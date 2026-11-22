@@ -287,6 +287,9 @@ func checkHost(c *sshx.Client, shims []string) []finding {
 		fs = append(fs, finding{text: c.Host + ": cannot read the clock"})
 	}
 
+	out, _, err = ssh(c, "sh -c "+sshx.ShellQuote(cpuScript))
+	fs = append(fs, cpuFinding(c.Host, resultOr(out, err)))
+
 	if len(shims) > 0 {
 		script := `for c in ` + strings.Join(shims, " ") + `; do command -v "$c" || echo "$c: not found"; done`
 		out, _, err = ssh(c, `"$SHELL" -lc `+sshx.ShellQuote(script))
@@ -300,6 +303,23 @@ func checkHost(c *sshx.Client, shims []string) []finding {
 		}
 	}
 	return fs
+}
+
+// cpuScript prints the CPU count, then the 1-minute load average.
+const cpuScript = `nproc && cut -d" " -f1 /proc/loadavg`
+
+// cpuFinding turns the output of cpuScript into an informational finding, so a
+// caller can size parallelism to the host.
+func cpuFinding(host, out string) finding {
+	f := strings.Fields(out)
+	if len(f) == 2 {
+		n, nerr := strconv.Atoi(f[0])
+		load, lerr := strconv.ParseFloat(f[1], 64)
+		if nerr == nil && n > 0 && lerr == nil && load >= 0 && !math.IsInf(load, 0) {
+			return finding{ok: true, text: fmt.Sprintf("%s: %d CPUs, load %s", host, n, f[1])}
+		}
+	}
+	return finding{text: fmt.Sprintf("%s: could not read the CPU count (%q)", host, truncate(strings.TrimSpace(out), 60))}
 }
 
 // toolFinding turns one line of the login-shell probe into a finding. A shim

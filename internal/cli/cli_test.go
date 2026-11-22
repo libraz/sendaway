@@ -316,6 +316,31 @@ func TestDoctorPathHead(t *testing.T) {
 	}
 }
 
+func TestCPUFinding(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		want string
+		ok   bool
+	}{
+		{"valid", "40\n0.52\n", "ok    h: 40 CPUs, load 0.52", true},
+		{"load as given", "4\n12.00\n", "ok    h: 4 CPUs, load 12.00", true},
+		{"garbage", "nproc: command not found\n", "FAIL  h: could not read the CPU count (\"nproc: command not found\")", false},
+		{"empty", "", "FAIL  h: could not read the CPU count (\"\")", false},
+		{"zero CPUs", "0\n0.10\n", "FAIL  h: could not read the CPU count (\"0\\n0.10\")", false},
+		{"missing load", "8\n", "FAIL  h: could not read the CPU count (\"8\")", false},
+		{"non-numeric load", "8\nabc\n", "FAIL  h: could not read the CPU count (\"8\\nabc\")", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := cpuFinding("h", tc.out)
+			if f.String() != tc.want || f.ok != tc.ok {
+				t.Fatalf("got %q (ok %v), want %q (ok %v)", f, f.ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
 func TestDiskFinding(t *testing.T) {
 	const df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 104857600 52428800 %d 50%% /\n"
 	out := func(kib int64) string {

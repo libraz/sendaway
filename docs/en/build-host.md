@@ -41,6 +41,7 @@ For each host in the user configuration (the default host and every route host) 
 | That command prints nothing on stdout | `<host>: ssh prints nothing on stdout` |
 | `sendaway version` runs and reports the local protocol | `<host>: sendaway <version> (protocol <n>)` |
 | `date +%s` is within 2 s of the local clock | `<host>: clock within 2s` |
+| CPU count and 1-minute load (`nproc`, `/proc/loadavg`), informational: size `-j` to the host | `<host>: <n> CPUs, load <load>` |
 | Each installed shim name resolves in the login shell (`$SHELL -lc 'command -v <name>'`) | `<host>: <path>` |
 
 Inside a project, doctor also runs `df -Pk` on the host for the nearest existing parent of the selected copy's root (the project root, or the slot copy chosen by `SENDAWAY_SLOT`) and prints `<host>: <free> free at <path> (min_free <min>)`. Free space below `min_free` is a warning.

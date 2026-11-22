@@ -48,7 +48,7 @@ Secret-like files (`.env`, keys, credentials, token-bearing `.npmrc`) are never 
 
 ## MAKEFLAGS and other variables
 
-`MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `CTEST_PARALLEL_LEVEL`, `GOFLAGS`, `GOMAXPROCS` and a few others are forwarded, so a `-j2` set for the workstation applies on the host as well. To use the host's cores, unset or change them in the shell, or use a project-specific wrapper. `sendaway which <command>` lists which variables are forwarded or dropped for a command.
+`MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `CTEST_PARALLEL_LEVEL`, `GOFLAGS`, `GOMAXPROCS` and a few others are forwarded, so a `-j2` set for the workstation applies on the host as well. To use the host's cores, unset or change them in the shell, or use a project-specific wrapper. `sendaway which <command>` lists which variables are forwarded or dropped for a command. `sendaway doctor` prints each host's CPU count, so a job count can be sized to the host rather than the workstation.
 
 A variable you need on the host that is not forwarded goes into `env:` in `.sendaway.yml`. Variables with secret-like names or workstation-only values stay dropped even then.
 

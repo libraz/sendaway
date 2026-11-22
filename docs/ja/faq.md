@@ -48,7 +48,7 @@
 
 ## MAKEFLAGS などの変数
 
-`MAKEFLAGS`、`CMAKE_BUILD_PARALLEL_LEVEL`、`CTEST_PARALLEL_LEVEL`、`GOFLAGS`、`GOMAXPROCS` などは転送されるので、ワークステーション向けに設定した `-j2` はホストでも有効になります。ホストのコア数を使うには、シェルでそれらを unset または変更するか、プロジェクト専用のラッパーを使います。`sendaway which <command>` は、コマンドについて転送される変数と除外される変数を一覧します。
+`MAKEFLAGS`、`CMAKE_BUILD_PARALLEL_LEVEL`、`CTEST_PARALLEL_LEVEL`、`GOFLAGS`、`GOMAXPROCS` などは転送されるので、ワークステーション向けに設定した `-j2` はホストでも有効になります。ホストのコア数を使うには、シェルでそれらを unset または変更するか、プロジェクト専用のラッパーを使います。`sendaway which <command>` は、コマンドについて転送される変数と除外される変数を一覧します。`sendaway doctor` は各ホストの CPU 数を表示するので、ジョブ数はワークステーションではなくホストに合わせて決められます。
 
 転送されない変数がホストで必要な場合は、`.sendaway.yml` の `env:` に入れます。シークレットらしい名前の変数や、ワークステーションにしかない値の変数は、その場合でも除外されたままです。
 

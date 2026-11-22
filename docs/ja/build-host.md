@@ -41,6 +41,7 @@
 | そのコマンドが stdout に何も出力しない | `<host>: ssh prints nothing on stdout` |
 | `sendaway version` が動き、ローカルと同じプロトコルを報告する | `<host>: sendaway <version> (protocol <n>)` |
 | `date +%s` がローカルの時計と 2 秒以内に収まる | `<host>: clock within 2s` |
+| CPU 数と 1 分間の負荷（`nproc`、`/proc/loadavg`）。情報提供用で、`-j` をホストに合わせるために使えます | `<host>: <n> CPUs, load <load>` |
 | インストール済みの各 shim 名がログインシェルで解決できる（`$SHELL -lc 'command -v <name>'`） | `<host>: <path>` |
 
 プロジェクトの中で実行した場合、doctor はさらに、選択されたコピーのルート（プロジェクトのルート、または `SENDAWAY_SLOT` で選ばれたスロットのコピー）の存在する最も近い親ディレクトリについてホスト上で `df -Pk` を実行し、`<host>: <free> free at <path> (min_free <min>)` を表示します。空き容量が `min_free` を下回ると警告になります。
