@@ -93,9 +93,7 @@ func removeEmptyParents(root, rel string) {
 func removeTypeChanges(root string, cur []string) error {
 	checked := make(map[string]bool)
 	for _, p := range cur {
-		parts := strings.Split(p, "/")
-		for i := 1; i < len(parts); i++ {
-			pre := strings.Join(parts[:i], "/")
+		for pre := range ancestors(p) {
 			if checked[pre] {
 				continue
 			}

@@ -63,14 +63,21 @@ func Index(rules [][]string, argv []string) int {
 	return -1
 }
 
-// Decide returns the side argv runs on. A local match wins over a remote
-// match, and a command matching neither runs locally.
+// Find returns the side argv runs on and the rule that decided it, or nil
+// when no rule matches. A local match wins over a remote match, and a command
+// matching neither runs locally.
+func Find(argv []string, remote, local [][]string) (Side, []string) {
+	if i := Index(local, argv); i >= 0 {
+		return Local, local[i]
+	}
+	if i := Index(remote, argv); i >= 0 {
+		return Remote, remote[i]
+	}
+	return Local, nil
+}
+
+// Decide returns the side argv runs on, as Find decides it.
 func Decide(argv []string, remote, local [][]string) Side {
-	if Index(local, argv) >= 0 {
-		return Local
-	}
-	if Index(remote, argv) >= 0 {
-		return Remote
-	}
-	return Local
+	side, _ := Find(argv, remote, local)
+	return side
 }

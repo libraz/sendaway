@@ -23,6 +23,8 @@ const (
 	idPrefix     = "r-"
 	metaName     = "meta.json"
 	logName      = "output.log"
+	artifactsDir = "artifacts"
+	fetchedDir   = "fetched"
 )
 
 // ErrNoRuns is returned by Latest when nothing has been recorded.
@@ -83,7 +85,7 @@ func (s *Store) Create() (*Run, error) {
 	}
 	id := idPrefix + s.now().UTC().Format(idTimeLayout) + "-" + hex.EncodeToString(suffix[:])
 	dir := filepath.Join(s.dir, id)
-	for _, d := range []string{dir, filepath.Join(dir, "artifacts"), filepath.Join(dir, "fetched")} {
+	for _, d := range []string{dir, filepath.Join(dir, artifactsDir), filepath.Join(dir, fetchedDir)} {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			return nil, fmt.Errorf("create run dir: %w", err)
 		}
@@ -99,10 +101,7 @@ func (s *Store) Create() (*Run, error) {
 func (r *Run) Dir() string { return r.dir }
 
 // ArtifactsDir returns the directory for collected artifacts.
-func (r *Run) ArtifactsDir() string { return filepath.Join(r.dir, "artifacts") }
-
-// FetchedDir returns the directory for explicitly fetched files.
-func (r *Run) FetchedDir() string { return filepath.Join(r.dir, "fetched") }
+func (r *Run) ArtifactsDir() string { return filepath.Join(r.dir, artifactsDir) }
 
 // Record closes the log, writes meta.json for the run (setting m.ID) and prunes old runs.
 func (r *Run) Record(m Meta) error {
@@ -217,6 +216,12 @@ func (s *Store) Latest() (Meta, error) {
 
 // Dir returns the directory of the run with the given id.
 func (s *Store) Dir(id string) string { return filepath.Join(s.dir, id) }
+
+// LogPath returns the output log of the run id.
+func (s *Store) LogPath(id string) string { return filepath.Join(s.Dir(id), logName) }
+
+// FetchedDir returns the directory for files explicitly fetched into the run id.
+func (s *Store) FetchedDir(id string) string { return filepath.Join(s.Dir(id), fetchedDir) }
 
 // TreeChanged reports whether the run's stored fingerprint differs from current.
 func (m Meta) TreeChanged(current string) bool { return m.Fingerprint != current }

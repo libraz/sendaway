@@ -81,10 +81,7 @@ func (c *Client) options() ([]string, error) {
 // configuration for it, so an edited Host entry gets a new master instead of
 // reusing one that still points at the old address, port or user.
 func (c *Client) controlPath() (string, error) {
-	args := []string{"-G"}
-	if c.SSHConfig != "" {
-		args = append(args, "-F", c.SSHConfig)
-	}
+	args := append([]string{"-G"}, configArgs(c.SSHConfig)...)
 	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ssh", append(args, c.Host)...) //nolint:gosec // the alias comes from the user configuration
@@ -123,17 +120,7 @@ func (c *Client) Open(ctx context.Context) (*Session, error) {
 		Stdin:  stdin,
 		Stdout: stdout,
 		Stderr: stderr,
-		Wait: func() (int, error) {
-			err := cmd.Wait()
-			var ee *exec.ExitError
-			if errors.As(err, &ee) && ctx.Err() == nil {
-				return ee.ExitCode(), nil
-			}
-			if err != nil {
-				return -1, err
-			}
-			return 0, nil
-		},
+		Wait:   func() (int, error) { return exitStatus(ctx, cmd.Wait()) },
 	}, nil
 }
 
@@ -285,15 +272,24 @@ func runRsync(ctx context.Context, args []string, stdin []byte) (code int, stdou
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
-	err = cmd.Run()
+	code, err = exitStatus(ctx, cmd.Run())
+	if err != nil {
+		return code, "", errBuf.String(), err
+	}
+	return code, out.String(), errBuf.String(), nil
+}
+
+// exitStatus maps the error of a finished child to its exit code. A non-zero
+// exit is not an error unless ctx was cancelled; any other failure is -1 with err.
+func exitStatus(ctx context.Context, err error) (int, error) {
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ctx.Err() == nil {
-		return ee.ExitCode(), out.String(), errBuf.String(), nil
+		return ee.ExitCode(), nil
 	}
 	if err != nil {
-		return -1, "", errBuf.String(), err
+		return -1, err
 	}
-	return 0, out.String(), errBuf.String(), nil
+	return 0, nil
 }
 
 // command builds a child in its own process group that receives SIGTERM, as a group,

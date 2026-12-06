@@ -352,7 +352,7 @@ func (f *fixture) assertLockFree(t *testing.T) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	l, err := lock.Acquire(ctx, filepath.Join(f.repoDir(t), "lock"), nil, nil)
+	l, err := lock.Acquire(ctx, filepath.Join(f.repoDir(t), lockFile), nil, nil)
 	if err != nil {
 		t.Fatalf("remote lock still held: %v", err)
 	}
@@ -684,7 +684,7 @@ func TestFetchOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	holder := fmt.Sprintf(`{"run":"r-other","started_unix_ms":%d,"pid":1}`, time.Now().UnixMilli())
-	held, err := lock.Acquire(context.Background(), filepath.Join(dir, "lock"), []byte(holder), nil)
+	held, err := lock.Acquire(context.Background(), filepath.Join(dir, lockFile), []byte(holder), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -702,7 +702,7 @@ func TestFetchOp(t *testing.T) {
 	}
 
 	// Time spent waiting for the remote lock is not reported as clock skew.
-	held, err = lock.Acquire(context.Background(), filepath.Join(dir, "lock"), []byte(holder), nil)
+	held, err = lock.Acquire(context.Background(), filepath.Join(dir, lockFile), []byte(holder), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

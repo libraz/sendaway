@@ -69,7 +69,7 @@ func command(args []string, stdout, stderr *os.File) int {
 	case "help", "-h", "--help":
 		_, _ = io.WriteString(stdout, helpText)
 	case "version":
-		_, _ = fmt.Fprintf(stdout, "sendaway %s\nprotocol %d\n", version(), proto.Protocol)
+		_, _ = fmt.Fprintf(stdout, "%s %s\nprotocol %d\n", commandName, version(), proto.Protocol)
 	case "init":
 		err = initCmd(stdout, rest)
 	case "install-shims":
@@ -85,7 +85,7 @@ func command(args []string, stdout, stderr *os.File) int {
 	case "fetch":
 		return fetchCmd(rest, stderr)
 	case "forget":
-		return forgetCmd(rest, stdout, stderr)
+		return forgetCmd(rest, stderr)
 	case "shell":
 		err = shellCmd(rest)
 	case "runs":
@@ -116,22 +116,10 @@ func usage(format string, a ...any) error {
 }
 
 // stateDir returns ${XDG_STATE_HOME:-~/.local/state}/sendaway.
-func stateDir() (string, error) { return xdgDir("XDG_STATE_HOME", ".local/state") }
+func stateDir() (string, error) { return config.XDGDir("XDG_STATE_HOME", ".local/state") }
 
 // dataDir returns ${XDG_DATA_HOME:-~/.local/share}/sendaway.
-func dataDir() (string, error) { return xdgDir("XDG_DATA_HOME", ".local/share") }
-
-func xdgDir(env, fallback string) (string, error) {
-	base := os.Getenv(env)
-	if base == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		base = filepath.Join(home, filepath.FromSlash(fallback))
-	}
-	return filepath.Join(base, commandName), nil
-}
+func dataDir() (string, error) { return config.XDGDir("XDG_DATA_HOME", ".local/share") }
 
 // shimDirPath is where install-shims puts its links.
 func shimDirPath() (string, error) {
@@ -219,11 +207,7 @@ func resolveTarget(p *project) (*target, error) {
 	if err != nil {
 		return nil, err
 	}
-	path, err := config.DefaultUserPath()
-	if err != nil {
-		return nil, err
-	}
-	user, err := config.LoadUser(path)
+	user, path, err := loadUser()
 	if err != nil {
 		return nil, err
 	}
@@ -237,8 +221,26 @@ func resolveTarget(p *project) (*target, error) {
 	}
 	return &target{
 		host: host, user: user, state: state, slot: slot, remote: slotRoot(p.root, slot),
-		client: &sshx.Client{Host: host, SSHConfig: user.SSHConfig, StateDir: state},
+		client: newClient(user, host, state),
 	}, nil
+}
+
+// loadUser reads the user configuration and returns the path it came from.
+func loadUser() (*config.User, string, error) {
+	path, err := config.DefaultUserPath()
+	if err != nil {
+		return nil, "", err
+	}
+	u, err := config.LoadUser(path)
+	if err != nil {
+		return nil, "", err
+	}
+	return u, path, nil
+}
+
+// newClient returns the ssh transport for host under the user configuration.
+func newClient(u *config.User, host, state string) *sshx.Client {
+	return &sshx.Client{Host: host, SSHConfig: u.SSHConfig, StateDir: state}
 }
 
 func (t *target) params(p *project, stderr *os.File) run.Params {

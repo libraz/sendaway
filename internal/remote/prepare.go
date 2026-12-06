@@ -85,6 +85,7 @@ func fileHash(name string) ([]byte, error) {
 // runPrepare runs one prepare command in the root like the child, with its
 // merged output sent as notes.
 func (ss *session) runPrepare(req *proto.Request, run []string) error {
+	cmdline := strings.Join(run, " ")
 	r, w, err := os.Pipe()
 	if err != nil {
 		return err
@@ -97,10 +98,10 @@ func (ss *session) runPrepare(req *proto.Request, run []string) error {
 		if errors.Is(err, errAborted) {
 			return err
 		}
-		return fmt.Errorf("prepare %s: %w", strings.Join(run, " "), err)
+		return fmt.Errorf("prepare %s: %w", cmdline, err)
 	}
 	if e := exitStatus(state); e.Code != 0 {
-		return fmt.Errorf("prepare %s exited %d", strings.Join(run, " "), e.Code)
+		return fmt.Errorf("prepare %s exited %d", cmdline, e.Code)
 	}
 	return nil
 }

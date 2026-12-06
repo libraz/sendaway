@@ -88,37 +88,33 @@ func ParseProject(name string, data []byte) (*Project, error) {
 }
 
 func (p *parser) rules(n *yaml.Node, what string) ([][]string, error) {
-	if isNull(n) {
-		return nil, nil
-	}
-	if n.Kind != yaml.SequenceNode {
-		return nil, p.errf(n, "%s must be a list of rules", what)
-	}
 	var out [][]string
-	for _, c := range n.Content {
-		c = deref(c)
-		if c.Kind != yaml.SequenceNode {
-			return nil, p.errf(c, "a %s rule must be a list of words", what)
-		}
+	err := p.each(n, yaml.SequenceNode, what+" must be a list of rules", "a "+what+" rule must be a list of words", func(c *yaml.Node) error {
 		nodes, err := p.items(c, what+" rule")
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if len(nodes) == 0 {
-			return nil, p.errf(c, "empty %s rule", what)
+			return p.errf(c, "empty %s rule", what)
 		}
 		if nodes[0].Value == "" {
-			return nil, p.errf(nodes[0], "empty program name in %s rule", what)
+			return p.errf(nodes[0], "empty program name in %s rule", what)
 		}
 		rule := make([]string, len(nodes))
 		for i, w := range nodes {
-			// Malformed patterns are reported even when the match fails.
-			if _, err := path.Match(w.Value, ""); err != nil && i > 0 {
-				return nil, p.errf(w, "invalid glob %q in %s rule", w.Value, what)
+			if i > 0 {
+				// Malformed patterns are reported even when the match fails.
+				if _, err := path.Match(w.Value, ""); err != nil {
+					return p.errf(w, "invalid glob %q in %s rule", w.Value, what)
+				}
 			}
 			rule[i] = w.Value
 		}
 		out = append(out, rule)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -156,18 +152,8 @@ func (p *parser) envNames(n *yaml.Node) ([]string, error) {
 }
 
 func (p *parser) prepare(n *yaml.Node) ([]PrepareRule, error) {
-	if isNull(n) {
-		return nil, nil
-	}
-	if n.Kind != yaml.SequenceNode {
-		return nil, p.errf(n, "prepare must be a list of rules")
-	}
 	var out []PrepareRule
-	for _, c := range n.Content {
-		c = deref(c)
-		if c.Kind != yaml.MappingNode {
-			return nil, p.errf(c, "a prepare rule must be a mapping with when and run")
-		}
+	err := p.each(n, yaml.MappingNode, "prepare must be a list of rules", "a prepare rule must be a mapping with when and run", func(c *yaml.Node) error {
 		var rule PrepareRule
 		err := p.fields(c, func(key string, v *yaml.Node) (bool, error) {
 			var err error
@@ -182,15 +168,19 @@ func (p *parser) prepare(n *yaml.Node) ([]PrepareRule, error) {
 			return true, err
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if len(rule.When) == 0 {
-			return nil, p.errf(c, "prepare rule needs a non-empty when")
+			return p.errf(c, "prepare rule needs a non-empty when")
 		}
 		if len(rule.Run) == 0 || rule.Run[0] == "" {
-			return nil, p.errf(c, "prepare rule needs a non-empty run")
+			return p.errf(c, "prepare rule needs a non-empty run")
 		}
 		out = append(out, rule)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

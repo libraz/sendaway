@@ -17,6 +17,7 @@ import (
 	"github.com/libraz/sendaway/internal/config"
 	"github.com/libraz/sendaway/internal/proto"
 	"github.com/libraz/sendaway/internal/run"
+	"github.com/libraz/sendaway/internal/shim"
 	"github.com/libraz/sendaway/internal/sshx"
 )
 
@@ -25,6 +26,8 @@ const (
 	sshProbeTimeout = 30 * time.Second
 	// maxClockSkew is the host clock difference reported as a problem.
 	maxClockSkew = 2 * time.Second
+	// maxExcerpt bounds how much of a probe's output a finding quotes.
+	maxExcerpt = 60
 )
 
 // finding is one line of the doctor report. A warning is ok: it is shown but
@@ -58,7 +61,7 @@ func pathHead(name, shimDir, pathList string) finding {
 		}
 		cand := filepath.Join(entry, name)
 		fi, err := os.Stat(cand) //nolint:gosec // PATH entries are probed by design
-		if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+		if err != nil || !shim.IsExecutable(fi) {
 			continue
 		}
 		if di, err := os.Stat(entry); err == nil && os.SameFile(di, shimInfo) { //nolint:gosec // PATH entries are probed by design
@@ -79,7 +82,7 @@ func rsyncFinding(v sshx.RsyncVersion, err error) finding {
 
 // cmFinding checks that the control socket directory is private.
 func cmFinding(stateDir string) finding {
-	dir := filepath.Join(stateDir, "cm")
+	dir := sshx.ControlDir(stateDir)
 	fi, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return finding{ok: true, text: dir + " does not exist yet"}
@@ -98,7 +101,7 @@ func silentFinding(host, stdout string) finding {
 	if stdout == "" {
 		return finding{ok: true, text: host + ": ssh prints nothing on stdout"}
 	}
-	return finding{text: fmt.Sprintf("%s: ssh true printed %q on stdout; rc or profile output corrupts the protocol", host, truncate(stdout, 60))}
+	return finding{text: fmt.Sprintf("%s: ssh true printed %q on stdout; rc or profile output corrupts the protocol", host, truncate(stdout, maxExcerpt))}
 }
 
 // connectHint explains how to recover from an ssh failure, or returns "".
@@ -133,12 +136,15 @@ func versionFinding(host, out string) finding {
 	}
 	switch {
 	case version == "":
-		return finding{text: fmt.Sprintf("%s: sendaway not found or unreadable (%q); install it where a non-login ssh finds it", host, truncate(strings.TrimSpace(out), 60))}
+		return finding{text: fmt.Sprintf("%s: sendaway not found or unreadable (%q); install it where a non-login ssh finds it", host, excerpt(out))}
 	case protocol != proto.Protocol:
 		return finding{text: fmt.Sprintf("%s: sendaway %s speaks protocol %d, this one speaks %d", host, version, protocol, proto.Protocol)}
 	}
 	return finding{ok: true, text: fmt.Sprintf("%s: sendaway %s (protocol %d)", host, version, protocol)}
 }
+
+// excerpt trims out and cuts it to maxExcerpt for quoting in a finding.
+func excerpt(out string) string { return truncate(strings.TrimSpace(out), maxExcerpt) }
 
 func truncate(s string, n int) string {
 	if len(s) > n {
@@ -179,11 +185,7 @@ func doctorCmd(out io.Writer) int {
 	}
 	add(cmFinding(state))
 
-	userPath, err := config.DefaultUserPath()
-	if err != nil {
-		return fail(os.Stderr, err)
-	}
-	user, err := config.LoadUser(userPath)
+	user, userPath, err := loadUser()
 	if err != nil {
 		return fail(os.Stderr, err)
 	}
@@ -194,23 +196,16 @@ func doctorCmd(out io.Writer) int {
 	}
 	for _, h := range hosts {
 		section("host " + h)
-		client := &sshx.Client{Host: h, SSHConfig: user.SSHConfig, StateDir: state}
+		client := newClient(user, h, state)
 		for _, f := range checkHost(client, names) {
 			add(f)
 		}
 	}
 
-	if cwd, err := os.Getwd(); err == nil {
-		if proj, err := loadProject(cwd); err == nil {
-			if h := user.HostFor(proj.root); h != "" {
-				section("project disk on " + h)
-				client := &sshx.Client{Host: h, SSHConfig: user.SSHConfig, StateDir: state}
-				if slot, err := selectSlot(os.Getenv(slotEnv), proj.cfg.Slots); err != nil {
-					add(finding{text: err.Error()})
-				} else {
-					add(checkDisk(client, slotRoot(proj.root, slot), user.MinFree))
-				}
-			}
+	if proj, err := currentProject(); err == nil {
+		if h := user.HostFor(proj.root); h != "" {
+			section("project disk on " + h)
+			add(projectDiskFinding(newClient(user, h, state), proj, user.MinFree))
 		}
 	}
 
@@ -218,6 +213,16 @@ func doctorCmd(out io.Writer) int {
 		return run.ExitFailure
 	}
 	return 0
+}
+
+// projectDiskFinding checks the free space where the selected slot's copy of
+// proj lives on the client's host.
+func projectDiskFinding(c *sshx.Client, proj *project, minFree int64) finding {
+	slot, err := selectSlot(os.Getenv(slotEnv), proj.cfg.Slots)
+	if err != nil {
+		return finding{text: err.Error()}
+	}
+	return checkDisk(c, slotRoot(proj.root, slot), minFree)
 }
 
 // shimNames lists the symlinks in dir.
@@ -277,7 +282,7 @@ func checkHost(c *sshx.Client, shims []string) []finding {
 	}
 	fs := []finding{{ok: true, text: c.Host + ": reachable"}, silentFinding(c.Host, out)}
 
-	out, _, err = ssh(c, "sendaway version")
+	out, _, err = ssh(c, commandName+" version")
 	fs = append(fs, versionFinding(c.Host, resultOr(out, err)))
 
 	out, _, err = ssh(c, "date +%s")
@@ -291,8 +296,7 @@ func checkHost(c *sshx.Client, shims []string) []finding {
 	fs = append(fs, cpuFinding(c.Host, resultOr(out, err)))
 
 	if len(shims) > 0 {
-		script := `for c in ` + strings.Join(shims, " ") + `; do command -v "$c" || echo "$c: not found"; done`
-		out, _, err = ssh(c, `"$SHELL" -lc `+sshx.ShellQuote(script))
+		out, _, err = ssh(c, `"$SHELL" -lc `+sshx.ShellQuote(shimProbeScript(shims)))
 		if err != nil {
 			fs = append(fs, finding{text: c.Host + ": login shell probe failed: " + err.Error()})
 		} else {
@@ -303,6 +307,12 @@ func checkHost(c *sshx.Client, shims []string) []finding {
 		}
 	}
 	return fs
+}
+
+// shimProbeScript prints the path of each shim's command on the host, or
+// "<name>: not found".
+func shimProbeScript(shims []string) string {
+	return `for c in ` + strings.Join(shims, " ") + `; do command -v "$c" || echo "$c: not found"; done`
 }
 
 // cpuScript prints the CPU count, then the 1-minute load average.
@@ -319,7 +329,7 @@ func cpuFinding(host, out string) finding {
 			return finding{ok: true, text: fmt.Sprintf("%s: %d CPUs, load %s", host, n, f[1])}
 		}
 	}
-	return finding{text: fmt.Sprintf("%s: could not read the CPU count (%q)", host, truncate(strings.TrimSpace(out), 60))}
+	return finding{text: fmt.Sprintf("%s: could not read the CPU count (%q)", host, excerpt(out))}
 }
 
 // toolFinding turns one line of the login-shell probe into a finding. A shim
@@ -357,7 +367,7 @@ func diskFinding(host string, minFree int64, out string) finding {
 		}
 	}
 	if avail < 0 {
-		return finding{text: fmt.Sprintf("%s: cannot read free space (%q)", host, truncate(strings.TrimSpace(out), 60))}
+		return finding{text: fmt.Sprintf("%s: cannot read free space (%q)", host, excerpt(out))}
 	}
 	limit := "off"
 	if minFree > 0 {

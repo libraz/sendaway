@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"io"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -12,9 +11,6 @@ import (
 )
 
 const treeChangedNote = "(tree changed since this run)"
-
-// outputLogName is the file name of a run's recorded output inside its directory.
-const outputLogName = "output.log"
 
 func runsCmd(out io.Writer, args []string, latestOnly bool) error {
 	if len(args) > 0 {
@@ -115,7 +111,7 @@ func writeLast(out io.Writer, store *runlog.Store, m runlog.Meta, fp func(string
 	if len(m.Modified) > 0 {
 		p("modified: %s", strings.Join(m.Modified, ", "))
 	}
-	p("log:      %s", filepath.Join(store.Dir(m.ID), outputLogName))
+	p("log:      %s", store.LogPath(m.ID))
 	if changed(m, fp) {
 		p("%s", treeChangedNote)
 	}

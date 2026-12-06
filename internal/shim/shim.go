@@ -78,11 +78,16 @@ func Resolve(name, shimDir, pathList string) (string, error) {
 			continue
 		}
 		cand := filepath.Join(entry, name)
-		if fi, err := os.Stat(cand); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 { //nolint:gosec // PATH entries are probed by design
+		if fi, err := os.Stat(cand); err == nil && IsExecutable(fi) { //nolint:gosec // PATH entries are probed by design
 			return cand, nil
 		}
 	}
 	return "", fmt.Errorf("%s: %w", name, ErrNotFound)
+}
+
+// IsExecutable reports whether fi is a regular file with an execute bit set.
+func IsExecutable(fi os.FileInfo) bool {
+	return fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
 }
 
 // Passthrough reports whether SENDAWAY_PASSTHROUGH is set.

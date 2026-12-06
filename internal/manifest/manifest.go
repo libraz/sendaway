@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -64,20 +65,17 @@ func Build(root string) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(listed)
+	slices.Sort(listed)
+	listed = slices.Compact(listed)
 
 	m := &Manifest{}
 	dirs := map[string]map[string]struct{}{}
-	prev := ""
 	for _, p := range listed {
-		if p == prev {
-			continue
-		}
-		prev = p
 		if strings.HasSuffix(p, "/") {
 			return nil, fmt.Errorf("nested git repository %q is not supported", p)
 		}
-		fi, err := os.Lstat(filepath.Join(root, filepath.FromSlash(p)))
+		full := filepath.Join(root, filepath.FromSlash(p))
+		fi, err := os.Lstat(full)
 		// ENOTDIR: a tracked path whose parent directory was replaced by a file.
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			continue
@@ -92,7 +90,7 @@ func Build(root string) (*Manifest, error) {
 			return nil, err
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(filepath.Join(root, filepath.FromSlash(p)))
+			target, err := os.Readlink(full)
 			if err != nil {
 				return nil, fmt.Errorf("readlink %q: %w", p, err)
 			}

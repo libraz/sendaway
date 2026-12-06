@@ -67,11 +67,8 @@ func Scope(rel string, excludes []string) string {
 		}
 		end++
 	}
-	for _, entry := range excludes {
-		entry = path.Clean(entry)
-		if entry != "." && (rel == entry || strings.HasPrefix(rel, entry+"/")) {
-			return entry
-		}
+	if entry, ok := matchExclude(rel, excludes); ok {
+		return entry
 	}
 	return rel
 }
@@ -102,11 +99,21 @@ func matchedName(element string) string {
 
 // excluded reports whether rel equals an exclude entry or lies below one.
 func excluded(rel string, excludes []string) bool {
+	if _, ok := matchExclude(rel, excludes); ok {
+		return true
+	}
+	// An entry naming the root excludes everything.
+	return slices.ContainsFunc(excludes, func(entry string) bool { return path.Clean(entry) == "." })
+}
+
+// matchExclude returns the first cleaned exclude entry that rel equals or lies
+// below. Entries naming the root are ignored.
+func matchExclude(rel string, excludes []string) (string, bool) {
 	for _, entry := range excludes {
 		entry = path.Clean(entry)
-		if entry == "." || rel == entry || strings.HasPrefix(rel, entry+"/") {
-			return true
+		if entry != "." && (rel == entry || strings.HasPrefix(rel, entry+"/")) {
+			return entry, true
 		}
 	}
-	return false
+	return "", false
 }

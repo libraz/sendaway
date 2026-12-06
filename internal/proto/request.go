@@ -100,18 +100,18 @@ func (r *Request) Validate() error {
 	return checkPaths("artifacts", r.Artifacts)
 }
 
-// checkPaths applies checkRelPath to every entry of a path list named field.
+// checkPaths applies CheckRelPath to every entry of a path list named field.
 func checkPaths(field string, paths []string) error {
 	for _, p := range paths {
-		if err := checkRelPath(p); err != nil {
+		if err := CheckRelPath(p); err != nil {
 			return fmt.Errorf("%s: %w", field, err)
 		}
 	}
 	return nil
 }
 
-// checkRelPath accepts a non-empty, root-relative, slash-separated path with no NUL and no ".." component.
-func checkRelPath(p string) error {
+// CheckRelPath accepts a non-empty, root-relative, slash-separated path with no NUL and no ".." component.
+func CheckRelPath(p string) error {
 	switch {
 	case p == "":
 		return errors.New("empty path")

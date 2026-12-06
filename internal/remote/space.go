@@ -2,7 +2,6 @@ package remote
 
 import (
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -85,6 +84,11 @@ func within(p, base string) bool {
 	return p == base || strings.HasPrefix(p, strings.TrimSuffix(base, "/")+"/")
 }
 
+// cleanRoot reports whether p is a clean absolute path below /.
+func cleanRoot(p string) bool {
+	return filepath.IsAbs(p) && filepath.Clean(p) == p && p != "/"
+}
+
 // evictable reports whether a copy may be removed to make room for root: it is
 // not the current repository, not nested with root, does not hold the state
 // directory, and is on root's device.
@@ -107,7 +111,7 @@ func (s *Server) readCandidate(dir string) (candidate, bool) {
 		return candidate{}, false
 	}
 	root := string(b)
-	if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" {
+	if !cleanRoot(root) {
 		return candidate{}, false
 	}
 	if want, err := s.repoDir(root); err != nil || want != dir {
@@ -202,8 +206,7 @@ func (ss *session) ensureSpace(req *proto.Request, dir string) error {
 // evict removes a copy and its state unless its lock is held, and reports
 // whether it did. Failures are noted and leave the copy for the next run.
 func (ss *session) evict(c candidate) bool {
-	holder, _ := json.Marshal(lockHolder{Run: "evict", StartedUnixMs: time.Now().UnixMilli(), PID: os.Getpid()})
-	l, ok, err := lock.TryAcquire(filepath.Join(c.dir, "lock"), holder)
+	l, ok, err := lock.TryAcquire(filepath.Join(c.dir, lockFile), newLockHolder("evict"))
 	if err != nil {
 		ss.note(fmt.Sprintf("cannot lock %s: %v", c.root, err))
 		return false

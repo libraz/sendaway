@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -13,7 +14,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/libraz/sendaway/internal/magic"
 	"github.com/libraz/sendaway/internal/proto"
+	"github.com/libraz/sendaway/internal/shim"
 )
 
 // errAborted reports that the session aborted while a process group ran.
@@ -21,6 +24,13 @@ var errAborted = errors.New("aborted")
 
 // groupPoll is how often a signalled process group is checked for exit.
 const groupPoll = 20 * time.Millisecond
+
+const (
+	// pumpBufSize is the read size of an output pipe pump.
+	pumpBufSize = 32 << 10
+	// noteLineBufSize bounds the buffered part of one note line.
+	noteLineBufSize = 64 << 10
+)
 
 // passEnv are the variables the child inherits from remote-exec itself.
 var passEnv = []string{"HOME", "USER", "LOGNAME", "SHELL", "PATH"}
@@ -56,9 +66,9 @@ func (ss *session) runRequest(req *proto.Request, dir string) (proto.Exit, error
 	}
 	exit := exitStatus(state)
 
-	paths, mode := req.Artifacts, modeArtifacts
+	paths, mode := req.Artifacts, magic.Artifacts
 	if exit.Code == 0 && exit.Signal == 0 {
-		paths, mode = req.Pull, modePull
+		paths, mode = req.Pull, magic.Pull
 	}
 	exit.Collect, exit.Rejected, err = collect(req.Root, paths, mode)
 	if err != nil {
@@ -85,7 +95,7 @@ func launchArgv(env map[string]string, argv []string) []string {
 		shell = "/bin/sh"
 	}
 	a := []string{shell, "-lc", `exec env -- "$@"`, "sendaway"}
-	for _, k := range sortedKeys(env) {
+	for _, k := range slices.Sorted(maps.Keys(env)) {
 		a = append(a, k+"="+env[k])
 	}
 	return append(a, argv...)
@@ -100,19 +110,10 @@ func childEnv(fwd map[string]string) []string {
 			env = append(env, k+"="+v)
 		}
 	}
-	for _, k := range sortedKeys(fwd) {
+	for _, k := range slices.Sorted(maps.Keys(fwd)) {
 		env = append(env, k+"="+fwd[k])
 	}
-	return append(env, "SENDAWAY_PASSTHROUGH=1")
-}
-
-func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
+	return append(env, shim.PassthroughEnv+"=1")
 }
 
 // runChild runs the requested command, streaming its output as out/err frames.
@@ -123,19 +124,21 @@ func (ss *session) runChild(req *proto.Request) (*os.ProcessState, error) {
 	}
 	readers, writers := []*os.File{outR}, []*os.File{outW}
 	errW := outW
+	var errR *os.File
 	if !req.MergeOutput {
-		errR, w, err := os.Pipe()
+		r, w, err := os.Pipe()
 		if err != nil {
 			closeAll(readers, writers)
 			return nil, err
 		}
-		readers, writers, errW = append(readers, errR), append(writers, w), w
+		errR = r
+		readers, writers, errW = append(readers, r), append(writers, w), w
 	}
 
 	var wg sync.WaitGroup
 	wg.Go(func() { ss.pumpFrames(outR, proto.TypeOut) })
-	if len(readers) > 1 {
-		wg.Go(func() { ss.pumpFrames(readers[1], proto.TypeErr) })
+	if errR != nil {
+		wg.Go(func() { ss.pumpFrames(errR, proto.TypeErr) })
 	}
 	state, err := ss.runGroup(req.Cwd, launchArgv(req.Env, req.Argv), childEnv(req.Env), outW, errW, writers)
 	ss.drain(&wg, readers)
@@ -233,7 +236,7 @@ func closeAll(a, b []*os.File) {
 
 // pumpFrames forwards r as frames of type t until it ends.
 func (ss *session) pumpFrames(r io.Reader, t proto.Type) {
-	buf := make([]byte, 32<<10)
+	buf := make([]byte, pumpBufSize)
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
@@ -247,7 +250,7 @@ func (ss *session) pumpFrames(r io.Reader, t proto.Type) {
 
 // pumpNotes forwards r line by line as note frames.
 func (ss *session) pumpNotes(r io.Reader) {
-	br := bufio.NewReaderSize(r, 64<<10)
+	br := bufio.NewReaderSize(r, noteLineBufSize)
 	for {
 		line, err := br.ReadSlice('\n')
 		if len(line) > 0 {

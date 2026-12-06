@@ -3,9 +3,9 @@ package remote
 import (
 	"errors"
 	"io/fs"
+	"iter"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/libraz/sendaway/internal/magic"
 	"github.com/libraz/sendaway/internal/proto"
@@ -21,10 +21,16 @@ const (
 // artifactsLimit caps the total size of collected artifacts.
 const artifactsLimit = 64 << 20
 
-const (
-	modePull      = magic.Pull
-	modeArtifacts = magic.Artifacts
-)
+// ancestors yields each proper prefix of p that ends before a '/', shortest first.
+func ancestors(p string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for i := range len(p) {
+			if p[i] == '/' && !yield(p[:i]) {
+				return
+			}
+		}
+	}
+}
 
 // collect walks the root-relative paths without following symlinks and
 // returns the files to bring back and the ones refused. In pull mode a
@@ -40,7 +46,7 @@ func collect(root string, paths []string, mode magic.Mode) ([]string, []proto.Re
 		info, err := os.Lstat(full)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
-			if mode == modePull {
+			if mode == magic.Pull {
 				c.reject(p, reasonMissing)
 			}
 			continue
@@ -60,7 +66,7 @@ func collect(root string, paths []string, mode magic.Mode) ([]string, []proto.Re
 			}
 		}
 	}
-	if mode == modePull && len(c.rejected) > 0 {
+	if mode == magic.Pull && len(c.rejected) > 0 {
 		c.files = nil
 	}
 	return c.files, c.rejected, nil
@@ -77,9 +83,8 @@ type collector struct {
 
 // underSymlink reports whether a proper ancestor of p inside root is a symlink.
 func (c *collector) underSymlink(p string) bool {
-	parts := strings.Split(p, "/")
-	for i := 1; i < len(parts); i++ {
-		info, err := os.Lstat(filepath.Join(c.root, filepath.FromSlash(strings.Join(parts[:i], "/"))))
+	for pre := range ancestors(p) {
+		info, err := os.Lstat(filepath.Join(c.root, filepath.FromSlash(pre)))
 		if err != nil {
 			return false
 		}
@@ -132,7 +137,7 @@ func (c *collector) add(rel string, size int64) error {
 	switch {
 	case magic.Refused(c.mode, reason):
 		c.reject(rel, reason)
-	case c.mode == modeArtifacts && c.total+size > artifactsLimit:
+	case c.mode == magic.Artifacts && c.total+size > artifactsLimit:
 		c.reject(rel, reasonLimit)
 	default:
 		c.seen[rel] = true

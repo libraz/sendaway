@@ -28,6 +28,10 @@ const (
 	exitWait = 10 * time.Second
 	// stderrGrace bounds how long ssh's stderr may outlive its stdout.
 	stderrGrace = 2 * time.Second
+	// readBufSize is the size of the buffer ssh's stderr is read into.
+	readBufSize = 32 << 10
+	// noResultFmt reports remote-exec exiting without an exit frame.
+	noResultFmt = "remote-exec exited %d without a result"
 	// sshLost is ssh's exit code for a failed or dropped connection.
 	sshLost = 255
 	// closeStdin asks the writer to close the session's stdin.
@@ -83,7 +87,7 @@ type stderrPump struct {
 
 func (p *stderrPump) run(r io.Reader) {
 	defer close(p.done)
-	buf := make([]byte, 32<<10)
+	buf := make([]byte, readBufSize)
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
@@ -283,7 +287,7 @@ func (e ending) failure(pushed bool) string {
 	case e.exit == nil && e.code == sshLost:
 		return "connection lost during sync — nothing ran"
 	case e.exit == nil:
-		return fmt.Sprintf("remote-exec exited %d without a result", e.code)
+		return fmt.Sprintf(noResultFmt, e.code)
 	case e.exit.Error != "":
 		return e.exit.Error
 	}
@@ -360,7 +364,7 @@ func (s *session) handshake(in *interrupts, version string) *preHello {
 	case <-s.end:
 		e := s.finish(false)
 		if e.err != nil {
-			return &preHello{msg: "protocol error from remote-exec: " + e.err.Error()}
+			return &preHello{msg: e.failure(false)}
 		}
 		stderr := s.errs.held()
 		if reason, ok := sshx.ClassifyConnectError(stderr); ok {
@@ -368,7 +372,7 @@ func (s *session) handshake(in *interrupts, version string) *preHello {
 		}
 		ph := &preHello{stderr: stderr}
 		if strings.TrimSpace(stderr) == "" {
-			ph.msg = fmt.Sprintf("remote-exec exited %d without a result", e.code)
+			ph.msg = fmt.Sprintf(noResultFmt, e.code)
 		}
 		return ph
 	case <-in.done():

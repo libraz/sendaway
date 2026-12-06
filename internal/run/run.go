@@ -258,9 +258,9 @@ func (x *execution) remote(pl *plan, req *proto.Request) Outcome {
 	select {
 	case <-s.ready:
 	case <-s.gotExit:
-		return x.ended(s.finish(false), false)
+		return x.ended(s.finish(false))
 	case <-s.end:
-		return x.ended(s.finish(false), false)
+		return x.ended(s.finish(false))
 	case <-x.in.done():
 		s.finish(true)
 		return x.interrupted(x.in.signal())
@@ -280,11 +280,11 @@ func (x *execution) remote(pl *plan, req *proto.Request) Outcome {
 	case <-s.gotExit:
 		stopPush()
 		<-pushed
-		return x.ended(s.finish(false), false)
+		return x.ended(s.finish(false))
 	case <-s.end:
 		stopPush()
 		<-pushed
-		return x.ended(s.finish(false), false)
+		return x.ended(s.finish(false))
 	case <-x.in.done():
 		stopPush()
 		s.finish(true)
@@ -298,7 +298,7 @@ func (x *execution) remote(pl *plan, req *proto.Request) Outcome {
 		msg := "sync failed: " + pr.err.Error()
 		if e.exit == nil || e.err != nil {
 			x.con.line(msg)
-			return x.ended(e, false)
+			return x.ended(e)
 		}
 		return x.failRecorded(msg)
 	}
@@ -344,8 +344,8 @@ func (x *execution) startLines(s *session, pl *plan, res sshx.PushResult, syncTi
 }
 
 // ended reports a session that finished without a usable result.
-func (x *execution) ended(e ending, pushed bool) Outcome {
-	msg := e.failure(pushed)
+func (x *execution) ended(e ending) Outcome {
+	msg := e.failure(false)
 	if msg == "" {
 		msg = "remote-exec ended before the push"
 	}

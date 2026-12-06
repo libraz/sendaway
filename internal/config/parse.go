@@ -133,6 +133,27 @@ func (p *parser) words(n *yaml.Node, what string) ([]string, error) {
 	return out, nil
 }
 
+// each calls fn for every element of the sequence n, dereferenced and checked
+// to be of the given kind; a null n has no elements.
+func (p *parser) each(n *yaml.Node, kind yaml.Kind, listMsg, itemMsg string, fn func(c *yaml.Node) error) error {
+	if isNull(n) {
+		return nil
+	}
+	if n.Kind != yaml.SequenceNode {
+		return p.errf(n, "%s", listMsg)
+	}
+	for _, c := range n.Content {
+		c = deref(c)
+		if c.Kind != kind {
+			return p.errf(c, "%s", itemMsg)
+		}
+		if err := fn(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // scalar returns the string value of a scalar node.
 func (p *parser) scalar(n *yaml.Node, what string) (string, error) {
 	if n.Kind != yaml.ScalarNode || isNull(n) {
@@ -152,7 +173,7 @@ func (p *parser) relPath(n *yaml.Node) (string, error) {
 	case strings.HasPrefix(s, "/"):
 		return "", p.errf(n, "absolute path %q is outside the project root", s)
 	}
-	if containsDotDot(strings.Split(s, "/")) {
+	if slices.Contains(strings.Split(s, "/"), "..") {
 		return "", p.errf(n, "path %q contains \"..\" and leaves the project root", s)
 	}
 	c := path.Clean(s)
@@ -160,10 +181,6 @@ func (p *parser) relPath(n *yaml.Node) (string, error) {
 		return "", p.errf(n, "path %q names the project root itself", s)
 	}
 	return c, nil
-}
-
-func containsDotDot(parts []string) bool {
-	return slices.Contains(parts, "..")
 }
 
 func (p *parser) paths(n *yaml.Node, what string) ([]string, error) {

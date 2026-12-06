@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,21 +19,21 @@ func shimMain(args []string) int {
 	name := filepath.Base(args[0])
 	argv := append([]string{name}, args[1:]...)
 	if shim.Passthrough() {
-		return execLocal(argv, false, false)
+		return execUnmarked(argv)
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		return fail(os.Stderr, err)
 	}
-	if _, ok := shim.FindConfig(cwd); !ok {
-		return execLocal(argv, false, false)
-	}
 	proj, err := loadProject(cwd)
+	if errors.Is(err, errNoProject) {
+		return execUnmarked(argv)
+	}
 	if err != nil {
 		return fail(os.Stderr, err)
 	}
 	if match.Decide(argv, proj.cfg.Remote, proj.cfg.Local) == match.Local {
-		return execLocal(argv, true, false)
+		return execMarked(argv, false)
 	}
 	return remoteRun(proj, argv)
 }
@@ -55,28 +56,34 @@ func remoteRun(proj *project, argv []string) int {
 		Home:     home,
 		Stdout:   os.Stdout,
 	})
-	switch {
-	case o.Local:
-		return execLocal(argv, true, true)
-	case o.Signal != 0:
-		run.DieBySignal(o.Signal)
+	if o.Local {
+		return execMarked(argv, true)
 	}
-	return o.Code
+	return finish(o)
 }
 
-// execLocal replaces the process with the real argv[0]. marked adds
-// SENDAWAY_PASSTHROUGH=1; nice lowers the priority first.
-func execLocal(argv []string, marked, nice bool) int {
+// execUnmarked replaces the process with the real argv[0].
+func execUnmarked(argv []string) int {
+	return execReal(argv, func(path string, full []string) error {
+		return shim.Exec(path, full, os.Environ())
+	})
+}
+
+// execMarked is execUnmarked with SENDAWAY_PASSTHROUGH=1 added; nice lowers
+// the priority first.
+func execMarked(argv []string, nice bool) int {
+	return execReal(argv, func(path string, full []string) error {
+		return shim.ExecLocal(path, full, os.Environ(), nice)
+	})
+}
+
+// execReal resolves argv[0] and runs do; do returns only on failure.
+func execReal(argv []string, do func(path string, full []string) error) int {
 	path, err := realPath(argv[0])
 	if err != nil {
 		return fail(os.Stderr, err)
 	}
-	full := append([]string{path}, argv[1:]...)
-	if marked {
-		err = shim.ExecLocal(path, full, os.Environ(), nice)
-	} else {
-		err = shim.Exec(path, full, os.Environ())
-	}
+	err = do(path, append([]string{path}, argv[1:]...))
 	return fail(os.Stderr, fmt.Errorf("exec %s: %w", path, err))
 }
 
@@ -85,7 +92,8 @@ func realPath(name string) (string, error) {
 	if strings.Contains(name, "/") {
 		return name, nil
 	}
-	dir := shimDirFor(name)
+	self, _ := selfInfo() // nil when unavailable
+	dir := shimDirFor(name, self)
 	if dir == "" {
 		return exec.LookPath(name)
 	}
@@ -93,7 +101,7 @@ func realPath(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if sameAsSelf(path) {
+	if sameAsSelf(path, self) {
 		return "", fmt.Errorf("%s: %w", name, shim.ErrNotFound)
 	}
 	return path, nil
@@ -102,9 +110,8 @@ func realPath(name string) (string, error) {
 // shimDirFor returns the directory holding the shim for name: the first PATH
 // entry whose name is this binary, else the install-shims directory if it
 // exists, else "".
-func shimDirFor(name string) string {
-	self, err := selfInfo()
-	if err == nil {
+func shimDirFor(name string, self os.FileInfo) string {
+	if self != nil {
 		for _, entry := range filepath.SplitList(os.Getenv("PATH")) {
 			if entry == "" {
 				continue
@@ -130,9 +137,8 @@ func selfInfo() (os.FileInfo, error) {
 	return os.Stat(exe)
 }
 
-func sameAsSelf(path string) bool {
-	self, err := selfInfo()
-	if err != nil {
+func sameAsSelf(path string, self os.FileInfo) bool {
+	if self == nil {
 		return false
 	}
 	fi, err := os.Stat(path) //nolint:gosec // PATH entries are probed by design

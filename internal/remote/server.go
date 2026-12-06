@@ -27,14 +27,15 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/libraz/sendaway/internal/config"
 	"github.com/libraz/sendaway/internal/lock"
+	"github.com/libraz/sendaway/internal/magic"
 	"github.com/libraz/sendaway/internal/proto"
 )
 
@@ -54,6 +55,12 @@ const (
 
 	// queueLen is the capacity of the outgoing frame queue.
 	queueLen = 64
+
+	// writeBufSize is the size of the buffer in front of the output stream.
+	writeBufSize = 64 << 10
+
+	// lockFile names the repository lock in a state directory.
+	lockFile = "lock"
 )
 
 // Server serves remote-exec sessions. The zero value uses production timings
@@ -64,8 +71,7 @@ type Server struct {
 	// StateDir is the sendaway state directory; per-repository state lives in
 	// StateDir/repos/<hash>. Empty means ${XDG_STATE_HOME:-~/.local/state}/sendaway.
 	StateDir string
-	// PingInterval is the cadence at which a client pings. The server never
-	// pings; clients paired with this Server read it through Interval.
+	// PingInterval is the cadence at which a client pings. The server never pings.
 	PingInterval time.Duration
 	// PingTimeout is how long the server waits for any client frame before
 	// aborting the session.
@@ -78,9 +84,6 @@ type Server struct {
 	// nil means statfs(2). Tests replace it.
 	freeSpace func(path string) (uint64, error)
 }
-
-// Interval returns PingInterval, or DefaultPingInterval when it is zero.
-func (s *Server) Interval() time.Duration { return orDefault(s.PingInterval, DefaultPingInterval) }
 
 func (s *Server) pingTimeout() time.Duration { return orDefault(s.PingTimeout, DefaultPingTimeout) }
 
@@ -97,15 +100,10 @@ func orDefault(d, def time.Duration) time.Duration {
 func (s *Server) repoDir(root string) (string, error) {
 	base := s.StateDir
 	if base == "" {
-		state := os.Getenv("XDG_STATE_HOME")
-		if state == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return "", err
-			}
-			state = filepath.Join(home, ".local", "state")
+		var err error
+		if base, err = config.XDGDir("XDG_STATE_HOME", ".local/state"); err != nil {
+			return "", err
 		}
-		base = filepath.Join(state, "sendaway")
 	}
 	sum := sha256.Sum256([]byte(root))
 	return filepath.Join(base, "repos", hex.EncodeToString(sum[:])[:16]), nil
@@ -136,7 +134,7 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 	br := bufio.NewReader(in)
 	req, err := readRequest(br)
 	if err != nil {
-		if werr := ss.finish(proto.Exit{Error: err.Error()}); werr != nil {
+		if werr := ss.finish(errExit(err)); werr != nil {
 			return errors.Join(err, werr)
 		}
 		return err
@@ -228,7 +226,7 @@ func (ss *session) signal() syscall.Signal { return syscall.Signal(ss.abortSig.L
 // writeLoop is the only writer of out. After a write error it aborts the
 // session and discards the rest of the queue.
 func (ss *session) writeLoop(w io.Writer) {
-	bw := bufio.NewWriterSize(w, 64<<10)
+	bw := bufio.NewWriterSize(w, writeBufSize)
 	var err error
 	for f := range ss.out {
 		if err != nil {
@@ -343,6 +341,12 @@ type lockHolder struct {
 	PID           int    `json:"pid"`
 }
 
+// newLockHolder is the lock record for a run started now by this process.
+func newLockHolder(run string) []byte {
+	b, _ := json.Marshal(lockHolder{Run: run, StartedUnixMs: time.Now().UnixMilli(), PID: os.Getpid()})
+	return b
+}
+
 func (ss *session) lockWait(cur []byte) {
 	var h lockHolder
 	if json.Unmarshal(cur, &h) != nil || h.Run == "" {
@@ -373,8 +377,7 @@ func (ss *session) handle(req *proto.Request) (proto.Exit, *lock.Lock) {
 	}
 	// Measured before the lock: a wait for another run is not clock skew.
 	skew := time.Since(time.UnixMilli(req.SentUnixMs)).Round(100 * time.Millisecond)
-	holder, _ := json.Marshal(lockHolder{Run: req.Run, StartedUnixMs: time.Now().UnixMilli(), PID: os.Getpid()})
-	l, err := lock.Acquire(ss.ctx, filepath.Join(dir, "lock"), holder, ss.lockWait)
+	l, err := lock.Acquire(ss.ctx, filepath.Join(dir, lockFile), newLockHolder(req.Run), ss.lockWait)
 	if err != nil {
 		return errExit(fmt.Errorf("remote lock: %w", err)), nil
 	}
@@ -401,7 +404,7 @@ func (ss *session) handle(req *proto.Request) (proto.Exit, *lock.Lock) {
 	}
 
 	if req.Op == proto.OpFetch {
-		files, rejected, err := collect(req.Root, req.Pull, modePull)
+		files, rejected, err := collect(req.Root, req.Pull, magic.Pull)
 		if err != nil {
 			return errExit(err), l
 		}
@@ -422,14 +425,13 @@ func checkRequest(req *proto.Request) error {
 	if err := req.Validate(); err != nil {
 		return err
 	}
-	if !filepath.IsAbs(req.Root) || filepath.Clean(req.Root) != req.Root || req.Root == "/" {
+	if !cleanRoot(req.Root) {
 		return fmt.Errorf("root %q must be a clean absolute path below /", req.Root)
 	}
 	if req.Op != proto.OpExec {
 		return nil
 	}
-	if !filepath.IsAbs(req.Cwd) || filepath.Clean(req.Cwd) != req.Cwd ||
-		(req.Cwd != req.Root && !strings.HasPrefix(req.Cwd, req.Root+"/")) {
+	if !filepath.IsAbs(req.Cwd) || filepath.Clean(req.Cwd) != req.Cwd || !within(req.Cwd, req.Root) {
 		return fmt.Errorf("cwd %q is not inside root", req.Cwd)
 	}
 	for k, v := range req.Env {
@@ -442,18 +444,10 @@ func checkRequest(req *proto.Request) error {
 			return fmt.Errorf("prepare[%d]: when and run must not be empty", i)
 		}
 		for _, w := range r.When {
-			if !validRel(w) {
+			if proto.CheckRelPath(w) != nil {
 				return fmt.Errorf("prepare[%d]: invalid when path %q", i, w)
 			}
 		}
 	}
 	return nil
-}
-
-// validRel accepts a non-empty root-relative path without NUL or ".." components.
-func validRel(p string) bool {
-	if p == "" || strings.HasPrefix(p, "/") || strings.ContainsRune(p, 0) {
-		return false
-	}
-	return !slices.Contains(strings.Split(p, "/"), "..")
 }

@@ -21,9 +21,15 @@ type Route struct {
 	Host string
 }
 
+// Byte multiples used by size parsing and formatting.
+const (
+	mib = 1 << 20
+	gib = 1 << 30
+)
+
 // DefaultMinFree is the free space, in bytes, the build host keeps when
 // min_free is absent.
-const DefaultMinFree int64 = 20 << 30
+const DefaultMinFree int64 = 20 * gib
 
 // User is the decoded per-user configuration. LoadUser and ParseUser apply the
 // defaults, so a hand-built zero value has the free-space check disabled.
@@ -38,15 +44,25 @@ type User struct {
 
 // DefaultUserPath returns ${XDG_CONFIG_HOME:-~/.config}/sendaway/config.yml.
 func DefaultUserPath() (string, error) {
-	dir := os.Getenv("XDG_CONFIG_HOME")
-	if dir == "" {
+	dir, err := XDGDir("XDG_CONFIG_HOME", ".config")
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "config.yml"), nil
+}
+
+// XDGDir returns ${env:-~/fallback}/sendaway, where fallback is slash-separated
+// and relative to the home directory.
+func XDGDir(env, fallback string) (string, error) {
+	base := os.Getenv(env)
+	if base == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
-		dir = filepath.Join(home, ".config")
+		base = filepath.Join(home, filepath.FromSlash(fallback))
 	}
-	return filepath.Join(dir, "sendaway", "config.yml"), nil
+	return filepath.Join(base, "sendaway"), nil
 }
 
 // LoadUser reads and validates the user configuration at file. A missing file
@@ -54,7 +70,7 @@ func DefaultUserPath() (string, error) {
 func LoadUser(file string) (*User, error) {
 	data, err := os.ReadFile(file)
 	if errors.Is(err, fs.ErrNotExist) {
-		return &User{MinFree: DefaultMinFree}, nil
+		return ParseUser(file, nil)
 	}
 	if err != nil {
 		return nil, err
@@ -90,13 +106,7 @@ func ParseUser(name string, data []byte) (*User, error) {
 			if isNull(v) {
 				return true, nil
 			}
-			var s string
-			if s, err = p.scalar(v, "ssh_config"); err == nil {
-				u.SSHConfig, err = expandHome(s)
-				if err != nil {
-					err = p.errf(v, "%v", err)
-				}
-			}
+			u.SSHConfig, err = p.sshConfig(v)
 		default:
 			return false, nil
 		}
@@ -106,6 +116,17 @@ func ParseUser(name string, data []byte) (*User, error) {
 		return nil, err
 	}
 	return u, nil
+}
+
+func (p *parser) sshConfig(n *yaml.Node) (string, error) {
+	s, err := p.scalar(n, "ssh_config")
+	if err != nil {
+		return "", err
+	}
+	if s, err = expandHome(s); err != nil {
+		return "", p.errf(n, "%v", err)
+	}
+	return s, nil
 }
 
 func (p *parser) host(n *yaml.Node, what string) (string, error) {
@@ -128,7 +149,7 @@ func (p *parser) host(n *yaml.Node, what string) (string, error) {
 }
 
 // sizeUnits maps the accepted size units to their byte counts.
-var sizeUnits = map[string]int64{"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
+var sizeUnits = map[string]int64{"B": 1, "KiB": 1 << 10, "MiB": mib, "GiB": gib, "TiB": 1 << 40}
 
 var sizeForm = regexp.MustCompile(`^(-?[0-9]+)([A-Za-z]*)$`)
 
@@ -166,26 +187,16 @@ func (p *parser) size(n *yaml.Node, what string) (int64, error) {
 
 // FormatSize renders a byte count with one decimal in GiB, or in MiB below 1 GiB.
 func FormatSize[T ~int64 | ~uint64](b T) string {
-	if b >= 1<<30 {
-		return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30))
+	if b >= gib {
+		return fmt.Sprintf("%.1f GiB", float64(b)/gib)
 	}
-	return fmt.Sprintf("%.1f MiB", float64(b)/(1<<20))
+	return fmt.Sprintf("%.1f MiB", float64(b)/mib)
 }
 
 func (p *parser) routes(n *yaml.Node) ([]Route, error) {
-	if isNull(n) {
-		return nil, nil
-	}
-	if n.Kind != yaml.SequenceNode {
-		return nil, p.errf(n, "routes must be a list")
-	}
 	var out []Route
 	seen := map[string]bool{}
-	for _, c := range n.Content {
-		c = deref(c)
-		if c.Kind != yaml.MappingNode {
-			return nil, p.errf(c, "a route must be a mapping with path and host")
-		}
+	err := p.each(n, yaml.MappingNode, "routes must be a list", "a route must be a mapping with path and host", func(c *yaml.Node) error {
 		var r Route
 		var pathNode *yaml.Node
 		err := p.fields(c, func(key string, v *yaml.Node) (bool, error) {
@@ -202,22 +213,26 @@ func (p *parser) routes(n *yaml.Node) ([]Route, error) {
 			return true, err
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if pathNode == nil || r.Path == "" {
-			return nil, p.errf(c, "a route needs a path")
+			return p.errf(c, "a route needs a path")
 		}
 		if r.Host == "" {
-			return nil, p.errf(c, "a route needs a host")
+			return p.errf(c, "a route needs a host")
 		}
 		if r.Path, err = resolveRoutePath(r.Path); err != nil {
-			return nil, p.errf(pathNode, "%v", err)
+			return p.errf(pathNode, "%v", err)
 		}
 		if seen[r.Path] {
-			return nil, p.errf(pathNode, "duplicate route path %q", r.Path)
+			return p.errf(pathNode, "duplicate route path %q", r.Path)
 		}
 		seen[r.Path] = true
 		out = append(out, r)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

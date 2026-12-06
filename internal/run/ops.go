@@ -25,7 +25,7 @@ func Fetch(p Params, paths []string, dest string) Outcome {
 	}
 	if err := p.Transport.Pull(in.ctx, p.remoteRoot(), ex.Collect, dest); err != nil {
 		if sig := in.signal(); sig != 0 {
-			return Outcome{Code: 128 + int(sig), Signal: sig}
+			return signalled(sig)
 		}
 		con.line("fetch failed: " + err.Error())
 		return Outcome{Code: ExitFailure}
@@ -44,15 +44,17 @@ func Forget(p Params) Outcome {
 	return Outcome{}
 }
 
+// signalled is the outcome of a run ended by sig.
+func signalled(sig syscall.Signal) Outcome {
+	return Outcome{Code: 128 + int(sig), Signal: sig}
+}
+
 // call runs a request that has no push phase and returns its exit frame, or
 // nil and the outcome to end with.
 func call(p Params, con *console, in *interrupts, req *proto.Request) (*proto.Exit, Outcome) {
 	failed := func(msg string) (*proto.Exit, Outcome) {
 		con.line(msg)
 		return nil, Outcome{Code: ExitFailure}
-	}
-	killed := func(sig syscall.Signal) (*proto.Exit, Outcome) {
-		return nil, Outcome{Code: 128 + int(sig), Signal: sig}
 	}
 	req.Protocol = proto.Protocol
 	req.Root = p.remoteRoot()
@@ -69,7 +71,7 @@ func call(p Params, con *console, in *interrupts, req *proto.Request) (*proto.Ex
 	}
 	if ph := s.handshake(in, p.Version); ph != nil {
 		if ph.sig != 0 {
-			return killed(ph.sig)
+			return nil, signalled(ph.sig)
 		}
 		ph.show(con)
 		return nil, Outcome{Code: ExitFailure}
@@ -77,7 +79,7 @@ func call(p Params, con *console, in *interrupts, req *proto.Request) (*proto.Ex
 	s.request(req)
 	e, sig := s.await(in)
 	if sig != 0 {
-		return killed(sig)
+		return nil, signalled(sig)
 	}
 	if msg := e.failure(true); msg != "" {
 		return failed(msg)

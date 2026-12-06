@@ -22,11 +22,7 @@ func whichCmd(out io.Writer, argv []string) error {
 	if err != nil {
 		return err
 	}
-	userPath, err := config.DefaultUserPath()
-	if err != nil {
-		return err
-	}
-	user, err := config.LoadUser(userPath)
+	user, _, err := loadUser()
 	if err != nil {
 		return err
 	}
@@ -54,13 +50,10 @@ func which(out io.Writer, argv []string, cwd string, user *config.User, environ 
 		return err
 	}
 	cfg := proj.cfg
-	switch {
-	case match.Index(cfg.Local, argv) >= 0:
-		line("decision: local (matches local rule %s)", joinWords(cfg.Local[match.Index(cfg.Local, argv)]))
-	case match.Index(cfg.Remote, argv) >= 0:
-		line("decision: remote (matches remote rule %s)", joinWords(cfg.Remote[match.Index(cfg.Remote, argv)]))
-	default:
+	if side, rule := match.Find(argv, cfg.Remote, cfg.Local); rule == nil {
 		line("decision: local (no rule matches)")
+	} else {
+		line("decision: %s (matches %s rule %s)", side, side, joinWords(rule))
 	}
 	line("config:   %s", proj.file)
 	if host := user.HostFor(proj.root); host != "" {

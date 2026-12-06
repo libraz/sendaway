@@ -23,7 +23,7 @@ func TestRecordAndPrune(t *testing.T) {
 		if _, err := r.Log.WriteString("hello\n"); err != nil {
 			t.Fatal(err)
 		}
-		for _, d := range []string{r.Dir(), r.ArtifactsDir(), r.FetchedDir()} {
+		for _, d := range []string{r.Dir(), r.ArtifactsDir(), s.FetchedDir(r.ID)} {
 			fi, err := os.Stat(d)
 			if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
 				t.Fatalf("bad dir %s: %v %v", d, fi, err)

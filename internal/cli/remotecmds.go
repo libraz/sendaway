@@ -2,10 +2,8 @@ package cli
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"syscall"
 
 	"github.com/libraz/sendaway/internal/remote"
@@ -38,7 +36,7 @@ func localCmd(argv []string) int {
 	if len(argv) == 0 {
 		return fail(os.Stderr, usage("local needs a command"))
 	}
-	return execLocal(argv, true, false)
+	return execMarked(argv, false)
 }
 
 func fetchCmd(paths []string, stderr *os.File) int {
@@ -53,15 +51,15 @@ func fetchCmd(paths []string, stderr *os.File) int {
 	if err != nil {
 		return fail(stderr, err)
 	}
-	m, err := runlog.Open(t.state, nil).Latest()
+	store := runlog.Open(t.state, nil)
+	m, err := store.Latest()
 	if err != nil {
 		return fail(stderr, err)
 	}
-	dest := filepath.Join(runlog.Open(t.state, nil).Dir(m.ID), "fetched")
-	return finish(run.Fetch(t.params(proj, stderr), paths, dest))
+	return finish(run.Fetch(t.params(proj, stderr), paths, store.FetchedDir(m.ID)))
 }
 
-func forgetCmd(args []string, _ io.Writer, stderr *os.File) int {
+func forgetCmd(args []string, stderr *os.File) int {
 	if len(args) > 0 {
 		return fail(stderr, usage("forget takes no arguments"))
 	}

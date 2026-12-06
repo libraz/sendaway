@@ -19,9 +19,12 @@ const (
 )
 
 // HeadLen is the number of leading bytes Classify inspects. It covers the tar magic at offset 257.
-const HeadLen = 262
+const HeadLen = tarOffset + len(tarMagic)
 
-const tarOffset = 257
+const (
+	tarOffset = 257
+	tarMagic  = "ustar"
+)
 
 type signature struct {
 	magic  []byte
@@ -48,8 +51,6 @@ var signatures = []signature{
 	{[]byte{0x42, 0x5A, 0x68}, ReasonArchive},
 }
 
-var tarMagic = []byte("ustar")
-
 // Classify returns the reason a file with the given leading bytes is refused, or "" when
 // its content is not recognised as native or archive data (WASM and text pass). head may be
 // shorter than HeadLen; a short head simply matches fewer signatures.
@@ -60,7 +61,7 @@ func Classify(head []byte) string {
 		}
 	}
 	end := tarOffset + len(tarMagic)
-	if len(head) >= end && bytes.Equal(head[tarOffset:end], tarMagic) {
+	if len(head) >= end && string(head[tarOffset:end]) == tarMagic {
 		return ReasonArchive
 	}
 	return ""

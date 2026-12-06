@@ -198,7 +198,7 @@ func TestEvictionSkipConditions(t *testing.T) {
 				t.Fatalf("dir %s is not the current dir %s", dir, e.curDir)
 			}
 			if tc.lock == "held" {
-				l, err := lock.Acquire(context.Background(), filepath.Join(dir, "lock"), []byte("{}"), nil)
+				l, err := lock.Acquire(context.Background(), filepath.Join(dir, lockFile), []byte("{}"), nil)
 				if err != nil {
 					t.Fatal(err)
 				}
