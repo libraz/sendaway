@@ -55,10 +55,7 @@ func pathHead(name, shimDir, pathList string) finding {
 	if err != nil {
 		return finding{text: fmt.Sprintf("%s: shim directory %s: %v", name, shimDir, err)}
 	}
-	for _, entry := range filepath.SplitList(pathList) {
-		if entry == "" {
-			entry = "."
-		}
+	for _, entry := range shim.PathDirs(pathList) {
 		cand := filepath.Join(entry, name)
 		fi, err := os.Stat(cand) //nolint:gosec // PATH entries are probed by design
 		if err != nil || !shim.IsExecutable(fi) {

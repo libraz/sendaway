@@ -69,10 +69,7 @@ func Resolve(name, shimDir, pathList string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("stat shim dir: %w", err)
 	}
-	for _, entry := range filepath.SplitList(pathList) {
-		if entry == "" {
-			entry = "."
-		}
+	for _, entry := range PathDirs(pathList) {
 		di, err := os.Stat(entry) //nolint:gosec // PATH entries are probed by design
 		if err != nil || !di.IsDir() || os.SameFile(di, shimInfo) {
 			continue
@@ -83,6 +80,18 @@ func Resolve(name, shimDir, pathList string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%s: %w", name, ErrNotFound)
+}
+
+// PathDirs splits a PATH-style list into directories; an empty entry names
+// the current directory, as it does for the shell.
+func PathDirs(pathList string) []string {
+	dirs := filepath.SplitList(pathList)
+	for i, d := range dirs {
+		if d == "" {
+			dirs[i] = "."
+		}
+	}
+	return dirs
 }
 
 // IsExecutable reports whether fi is a regular file with an execute bit set.

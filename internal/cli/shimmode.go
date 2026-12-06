@@ -112,10 +112,7 @@ func realPath(name string) (string, error) {
 // exists, else "".
 func shimDirFor(name string, self os.FileInfo) string {
 	if self != nil {
-		for _, entry := range filepath.SplitList(os.Getenv("PATH")) {
-			if entry == "" {
-				continue
-			}
+		for _, entry := range shim.PathDirs(os.Getenv("PATH")) {
 			if fi, err := os.Stat(filepath.Join(entry, name)); err == nil && os.SameFile(fi, self) { //nolint:gosec // PATH entries are probed by design
 				return entry
 			}
