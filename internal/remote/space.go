@@ -217,7 +217,7 @@ func (ss *session) evict(c candidate) bool {
 	defer func() { _ = l.Release() }()
 	for _, p := range []string{c.root, c.dir} {
 		if err := os.RemoveAll(p); err != nil {
-			ss.note(fmt.Sprintf("cannot remove %s: %v", c.root, err))
+			ss.note(fmt.Sprintf("cannot remove %s: %v", p, err))
 			return false
 		}
 	}
