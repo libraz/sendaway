@@ -32,9 +32,13 @@ func whichCmd(out io.Writer, argv []string) error {
 
 // which explains where argv would run from cwd: the decision and the rule
 // behind it, the host, and the variables forwarded or dropped.
-func which(out io.Writer, argv []string, cwd string, user *config.User, environ []string, home string) error {
+func which(out io.Writer, argv []string, cwd string, user *config.User, environ []string, home string) (err error) {
 	line := func(format string, a ...any) { _, _ = fmt.Fprintf(out, format+"\n", a...) }
-	defer line("(commands started by a local run stay local)")
+	defer func() {
+		if err == nil {
+			line("(commands started by a local run stay local)")
+		}
+	}()
 
 	line("command:  %s", strings.Join(argv, " "))
 	if shim.Passthrough() {
