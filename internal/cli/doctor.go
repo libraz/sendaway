@@ -309,7 +309,11 @@ func checkHost(c *sshx.Client, shims []string) []finding {
 // shimProbeScript prints the path of each shim's command on the host, or
 // "<name>: not found".
 func shimProbeScript(shims []string) string {
-	return `for c in ` + strings.Join(shims, " ") + `; do command -v "$c" || echo "$c: not found"; done`
+	words := make([]string, len(shims))
+	for i, s := range shims {
+		words[i] = sshx.ShellQuote(s)
+	}
+	return `for c in ` + strings.Join(words, " ") + `; do command -v "$c" || echo "$c: not found"; done`
 }
 
 // cpuScript prints the CPU count, then the 1-minute load average.
