@@ -327,10 +327,19 @@ func cpuFinding(host, out string) finding {
 		n, nerr := strconv.Atoi(f[0])
 		load, lerr := strconv.ParseFloat(f[1], 64)
 		if nerr == nil && n > 0 && lerr == nil && load >= 0 && !math.IsInf(load, 0) {
-			return finding{ok: true, text: fmt.Sprintf("%s: %d CPUs, load %s", host, n, f[1])}
+			return finding{ok: true, text: cpuLine(host, n, f[1])}
 		}
 	}
 	return finding{text: fmt.Sprintf("%s: could not read the CPU count (%q)", host, excerpt(out))}
+}
+
+// cpuLine is the host's CPU count and load as doctor and ps show them; an
+// empty load is unknown.
+func cpuLine(host string, cpus int, load string) string {
+	if load == "" {
+		load = "unknown"
+	}
+	return fmt.Sprintf("%s: %d CPUs, load %s", host, cpus, load)
 }
 
 // toolFinding turns one line of the login-shell probe into a finding. A shim

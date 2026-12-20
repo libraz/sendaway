@@ -1,11 +1,15 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
+	"strings"
 	"syscall"
 
+	"github.com/libraz/sendaway/internal/proto"
 	"github.com/libraz/sendaway/internal/remote"
 	"github.com/libraz/sendaway/internal/run"
 	"github.com/libraz/sendaway/internal/runlog"
@@ -21,15 +25,75 @@ func currentProject() (*project, error) {
 	return loadProject(cwd)
 }
 
-func runCmd(argv []string, stderr *os.File) int {
-	if len(argv) == 0 {
-		return fail(stderr, usage("run needs a command"))
+// runOpts are the options of `sendaway run` that precede the command.
+type runOpts struct {
+	// commit is the revision of --commit; haveCommit tells an empty value from none.
+	commit     string
+	haveCommit bool
+	overlays   []string
+}
+
+// parseRunFlags splits the options of `sendaway run` from the command. Options
+// end at "--" or at the first argument not starting with "-".
+func parseRunFlags(args []string) (runOpts, []string, error) {
+	var o runOpts
+	i := 0
+loop:
+	for ; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "--":
+			i++
+			break loop
+		case !strings.HasPrefix(a, "-"):
+			break loop
+		case a == "--commit":
+			if i+1 >= len(args) {
+				return o, nil, usage("--commit needs a revision")
+			}
+			if o.haveCommit {
+				return o, nil, usage("--commit given twice")
+			}
+			i++
+			o.commit, o.haveCommit = args[i], true
+		case a == "--overlay":
+			if i+1 >= len(args) {
+				return o, nil, usage("--overlay needs a path")
+			}
+			i++
+			if v := args[i]; proto.CheckRelPath(v) != nil || path.Clean(v) != v || v == "." {
+				return o, nil, usage("overlay %q is not a clean root-relative path", v)
+			}
+			o.overlays = append(o.overlays, args[i])
+		default:
+			hint := ""
+			if strings.HasPrefix(a, "--commit=") || strings.HasPrefix(a, "--overlay=") {
+				hint = " (write --commit <rev> / --overlay <path> as two arguments)"
+			}
+			return o, nil, usage("unknown run option %q%s", a, hint)
+		}
+	}
+	if len(o.overlays) > 0 && !o.haveCommit {
+		return o, nil, usage("--overlay needs --commit")
+	}
+	if i >= len(args) {
+		return o, nil, usage("run needs a command")
+	}
+	return o, args[i:], nil
+}
+
+func runCmd(args []string, stderr *os.File) int {
+	opts, argv, err := parseRunFlags(args)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if opts.haveCommit && opts.commit == "" {
+		return fail(stderr, errors.New("--commit : not a commit"))
 	}
 	proj, err := currentProject()
 	if err != nil {
 		return fail(stderr, err)
 	}
-	return remoteRun(proj, argv)
+	return remoteRun(proj, argv, opts)
 }
 
 func localCmd(argv []string) int {
@@ -75,7 +139,7 @@ func forgetCmd(args []string, stderr *os.File) int {
 	if err != nil {
 		return fail(stderr, err)
 	}
-	if code := finish(run.Forget(t.params(proj, stderr))); code != 0 {
+	if code := finish(run.Forget(t.params(proj, stderr), t.state)); code != 0 {
 		return code
 	}
 	_, _ = fmt.Fprintf(stderr, "[sendaway] %s: removed %s and its state\n", t.host, t.remote)

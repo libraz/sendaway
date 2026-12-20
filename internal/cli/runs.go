@@ -173,6 +173,14 @@ func result(m runlog.Meta) string {
 	return fmt.Sprintf("exit %d", m.Code)
 }
 
+// shortSHA is the first 12 digits of a commit sha.
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
 // duration formats a run's duration as the trailer does.
 func duration(ms int64) string { return fmt.Sprintf("%.1fs", float64(ms)/1000) }
 
@@ -199,6 +207,9 @@ func writeRuns(out io.Writer, ms []runlog.Meta, fp func(string) (string, bool)) 
 	}
 	for _, m := range ms {
 		s := fmt.Sprintf("%s  %s  %s  %s  %s", m.ID, m.Host, result(m), duration(m.DurationMS), strings.Join(m.Argv, " "))
+		if m.Commit != "" {
+			s += "  (commit " + shortSHA(m.Commit) + ")"
+		}
 		if changed(m, cached) {
 			s += "  " + treeChangedNote
 		}
@@ -210,6 +221,12 @@ func writeLast(out io.Writer, store *runlog.Store, m runlog.Meta, fp func(string
 	p := func(format string, a ...any) { _, _ = fmt.Fprintf(out, format+"\n", a...) }
 	p("run:      %s", m.ID)
 	p("command:  %s", strings.Join(m.Argv, " "))
+	if m.Commit != "" {
+		p("commit:   %s", m.Commit)
+	}
+	if len(m.Overlays) > 0 {
+		p("overlays: %s", strings.Join(m.Overlays, ", "))
+	}
 	p("cwd:      %s", m.Cwd)
 	p("host:     %s", m.Host)
 	p("started:  %s", time.UnixMilli(m.StartUnixMS).Format(time.RFC3339))

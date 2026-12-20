@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/libraz/sendaway/internal/config"
+	"github.com/libraz/sendaway/internal/proto"
+	"github.com/libraz/sendaway/internal/run"
 	"github.com/libraz/sendaway/internal/runlog"
 	"github.com/libraz/sendaway/internal/sshx"
 )
@@ -302,10 +304,10 @@ func TestDoctorPathHead(t *testing.T) {
 	if f := skewFinding("h", 1010, now); f.ok {
 		t.Errorf("10s skew accepted: %v", f)
 	}
-	if f := versionFinding("h", "sendaway 1.2.3\nprotocol 1\n"); !f.ok {
+	if f := versionFinding("h", fmt.Sprintf("sendaway 1.2.3\nprotocol %d\n", proto.Protocol)); !f.ok {
 		t.Errorf("version: %v", f)
 	}
-	if f := versionFinding("h", "sendaway 1.2.3\nprotocol 2\n"); f.ok {
+	if f := versionFinding("h", fmt.Sprintf("sendaway 1.2.3\nprotocol %d\n", proto.Protocol+1)); f.ok {
 		t.Errorf("protocol mismatch accepted: %v", f)
 	}
 	if f := versionFinding("h", "bash: sendaway: command not found"); f.ok {
@@ -645,5 +647,263 @@ func TestSplitRunFlag(t *testing.T) {
 		if id != tt.id || msg != tt.err || !slices.Equal(rest, tt.rest) {
 			t.Errorf("splitRunFlag(%q) = %q, %q, %q; want %q, %q, %q", tt.args, id, rest, msg, tt.id, tt.rest, tt.err)
 		}
+	}
+}
+
+func TestParseRunFlags(t *testing.T) {
+	const twoArgs = " (write --commit <rev> / --overlay <path> as two arguments)"
+	cases := []struct {
+		name     string
+		args     []string
+		commit   string
+		overlays []string
+		argv     []string
+		err      string
+	}{
+		{name: "plain", args: []string{"make", "test"}, argv: []string{"make", "test"}},
+		{name: "commit", args: []string{"--commit", "HEAD", "make"}, commit: "HEAD", argv: []string{"make"}},
+		{name: "overlay before commit", args: []string{"--overlay", "a", "--commit", "X", "make"}, commit: "X", overlays: []string{"a"}, argv: []string{"make"}},
+		{name: "repeated overlay", args: []string{"--commit", "X", "--overlay", "a", "--overlay", "b/c", "make"}, commit: "X", overlays: []string{"a", "b/c"}, argv: []string{"make"}},
+		{name: "dash value", args: []string{"--commit", "-x", "make"}, commit: "-x", argv: []string{"make"}},
+		{name: "empty commit value", args: []string{"--commit", "", "make"}, commit: "", argv: []string{"make"}},
+		{name: "double dash ends options", args: []string{"--commit", "X", "--", "--commit", "y"}, commit: "X", argv: []string{"--commit", "y"}},
+		{name: "options stop at the command", args: []string{"make", "--commit", "X"}, argv: []string{"make", "--commit", "X"}},
+		{name: "commit last", args: []string{"--commit"}, err: "usage error: --commit needs a revision"},
+		{name: "overlay last", args: []string{"--commit", "X", "--overlay"}, err: "usage error: --overlay needs a path"},
+		{name: "commit twice", args: []string{"--commit", "X", "--commit", "Y", "make"}, err: "usage error: --commit given twice"},
+		{name: "overlay without commit", args: []string{"--overlay", "a", "make"}, err: "usage error: --overlay needs --commit"},
+		{name: "unknown option", args: []string{"-x", "make"}, err: `usage error: unknown run option "-x"`},
+		{name: "misspelled", args: []string{"--comit", "X", "make"}, err: `usage error: unknown run option "--comit"`},
+		{name: "commit equals", args: []string{"--commit=HEAD", "make"}, err: `usage error: unknown run option "--commit=HEAD"` + twoArgs},
+		{name: "overlay equals", args: []string{"--overlay=a", "make"}, err: `usage error: unknown run option "--overlay=a"` + twoArgs},
+		{name: "no command", args: []string{"--commit", "X"}, err: "usage error: run needs a command"},
+		{name: "double dash only", args: []string{"--"}, err: "usage error: run needs a command"},
+		{name: "empty", args: nil, err: "usage error: run needs a command"},
+		{name: "overlay empty", args: []string{"--commit", "X", "--overlay", "", "make"}, err: `usage error: overlay "" is not a clean root-relative path`},
+		{name: "overlay absolute", args: []string{"--commit", "X", "--overlay", "/abs", "make"}, err: `usage error: overlay "/abs" is not a clean root-relative path`},
+		{name: "overlay dotdot", args: []string{"--commit", "X", "--overlay", "a/../b", "make"}, err: `usage error: overlay "a/../b" is not a clean root-relative path`},
+		{name: "overlay dot slash", args: []string{"--commit", "X", "--overlay", "./a", "make"}, err: `usage error: overlay "./a" is not a clean root-relative path`},
+		{name: "overlay trailing slash", args: []string{"--commit", "X", "--overlay", "a/", "make"}, err: `usage error: overlay "a/" is not a clean root-relative path`},
+		{name: "overlay dot", args: []string{"--commit", "X", "--overlay", ".", "make"}, err: `usage error: overlay "." is not a clean root-relative path`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o, argv, err := parseRunFlags(tc.args)
+			if tc.err != "" {
+				if err == nil || err.Error() != tc.err {
+					t.Fatalf("err = %v, want %q", err, tc.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if o.commit != tc.commit || o.haveCommit != (tc.commit != "" || tc.name == "empty commit value") {
+				t.Errorf("commit = %q (given %v)", o.commit, o.haveCommit)
+			}
+			if !slices.Equal(o.overlays, tc.overlays) || !slices.Equal(argv, tc.argv) {
+				t.Errorf("overlays %q argv %q, want %q %q", o.overlays, argv, tc.overlays, tc.argv)
+			}
+		})
+	}
+}
+
+func TestRenderPs(t *testing.T) {
+	const now = 1_000_000_000
+	rep := &proto.PsReport{
+		NowUnixMs: now, CPUs: 32, Load: "18.20",
+		Copies: []proto.PsCopy{
+			{Root: "/Users/alice/Projects/formulon.slot-2", Held: true, Run: "r-20261220-101500-ab12", StartedUnixMs: now - 724_000, Label: "make test", Status: "stage 4/12: ctest"},
+			{Root: "/srv/b", Held: true, StartedUnixMs: now - 3_605_000},
+			{Root: "/srv/idle", UsedUnixMs: now - 3*3600_000},
+			{Root: "/srv/gone", UsedUnixMs: now - 48*3600_000, Missing: true},
+		},
+	}
+	table := "RUN                     ELAPSED  COMMAND    COPY                                   STATUS\n" +
+		"r-20261220-101500-ab12  12m4s    make test  /Users/alice/Projects/formulon.slot-2  stage 4/12: ctest\n" +
+		"-                       1h0m5s   -          /srv/b                                 -\n"
+	idle := "idle copies:\n" +
+		"LAST USED  COPY\n" +
+		"3h ago     /srv/idle\n" +
+		"2d ago     /srv/gone (missing)\n"
+	render := func(r *proto.PsReport, all bool) string {
+		var b bytes.Buffer
+		renderPs(&b, "amz-build01", r, all)
+		return b.String()
+	}
+	head := "amz-build01: 32 CPUs, load 18.20\n"
+	if got := render(rep, false); got != head+table {
+		t.Errorf("without --all:\n%s", got)
+	}
+	if got := render(rep, true); got != head+table+idle {
+		t.Errorf("with --all:\n%s", got)
+	}
+	empty := &proto.PsReport{NowUnixMs: now, CPUs: 4}
+	if got := render(empty, true); got != "amz-build01: 4 CPUs, load unknown\nno runs\nno idle copies\n" {
+		t.Errorf("empty report:\n%s", got)
+	}
+	skew := &proto.PsReport{NowUnixMs: now, CPUs: 4, Load: "0.10", Copies: []proto.PsCopy{
+		{Root: "/r", Held: true, Run: "r1", StartedUnixMs: now + 5000},
+		{Root: "/i", UsedUnixMs: now + 5000},
+	}}
+	want := "amz-build01: 4 CPUs, load 0.10\n" +
+		"RUN  ELAPSED  COMMAND  COPY  STATUS\n" +
+		"r1   0s       -        /r    -\n" +
+		"idle copies:\n" +
+		"LAST USED  COPY\n" +
+		"0m ago     /i\n"
+	if got := render(skew, true); got != want {
+		t.Errorf("clock skew:\n%s", got)
+	}
+}
+
+func TestLabel(t *testing.T) {
+	cfg := &config.Project{Remote: [][]string{{"make", "test*"}, {"go", "test"}}}
+	long := strings.Repeat("a", 70)
+	cases := []struct {
+		name string
+		argv []string
+		want string
+	}{
+		{"rule as written", []string{"make", "test-all"}, "make test*"},
+		{"second rule", []string{"go", "test", "./..."}, "go test"},
+		{"basename without rule", []string{"/usr/bin/ctest", "-j4", "secret"}, "ctest"},
+		{"no argv", nil, ""},
+		{"empty argv0", []string{""}, ""},
+		{"cut to 64 bytes", []string{long}, strings.Repeat("a", 64)},
+		{"cut at a rune boundary", []string{strings.Repeat("a", 63) + "\u3042"}, strings.Repeat("a", 63)},
+		{"control becomes space", []string{"a\x1bb"}, "a b"},
+		{"invalid utf8 replaced", []string{"a\xffb"}, "a\uFFFDb"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := label(cfg, tc.argv); got != tc.want {
+				t.Errorf("label = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	// Replacement happens before the cut: each "\xffa" becomes four bytes, so 22 of them are cut to 16.
+	got := label(&config.Project{}, []string{strings.Repeat("\xffa", 22)})
+	if want := strings.Repeat("\uFFFDa", 16); got != want {
+		t.Errorf("replace-then-cut = %q, want %q", got, want)
+	}
+	// A local rule is not consulted.
+	local := &config.Project{Local: [][]string{{"make", "format"}}}
+	if got := label(local, []string{"make", "format"}); got != "make" {
+		t.Errorf("local rule label = %q", got)
+	}
+}
+
+func TestLastCommit(t *testing.T) {
+	state := t.TempDir()
+	store := runlog.Open(state, nil)
+	sha := "0123456789abcdef0123456789abcdef01234567"
+	m := runlog.Meta{ID: "r1", Host: "h", Argv: []string{"make"}, Cwd: "/w", Commit: sha, Overlays: []string{"a.txt", "dir"}}
+	var b bytes.Buffer
+	writeLast(&b, store, m, func(string) (string, bool) { return "other", true })
+	out := b.String()
+	if !strings.Contains(out, "command:  make\ncommit:   "+sha+"\noverlays: a.txt, dir\ncwd:      /w\n") {
+		t.Errorf("output:\n%s", out)
+	}
+	if strings.Contains(out, treeChangedNote) {
+		t.Errorf("a commit run reports a tree change:\n%s", out)
+	}
+	b.Reset()
+	writeLast(&b, store, runlog.Meta{ID: "r2", Argv: []string{"make"}}, func(string) (string, bool) { return "", false })
+	if strings.Contains(b.String(), "commit:") || strings.Contains(b.String(), "overlays:") {
+		t.Errorf("plain run shows commit lines:\n%s", b.String())
+	}
+}
+
+func TestPsArgs(t *testing.T) {
+	for _, args := range [][]string{nil, {"--all"}} {
+		if err := checkPsArgs(args); err != nil {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	for _, args := range [][]string{{"--all", "--all"}, {"-a"}, {"x"}, {"--all", "x"}, {""}} {
+		err := checkPsArgs(args)
+		if err == nil || err.Error() != "usage error: ps takes only --all" {
+			t.Errorf("%q: err = %v", args, err)
+		}
+	}
+}
+
+func TestPsHosts(t *testing.T) {
+	tmp := t.TempDir()
+	open := func(name string) *os.File {
+		f, err := os.Create(filepath.Join(tmp, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		return f
+	}
+	slurp := func(name string) string {
+		b, err := os.ReadFile(filepath.Join(tmp, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	user := &config.User{Host: "alpha", Routes: []config.Route{{Host: "beta"}, {Host: "gamma"}}}
+	query := func(host string, stderr *os.File) (*proto.PsReport, run.Outcome) {
+		if host == "beta" {
+			_, _ = fmt.Fprintf(stderr, "[sendaway] beta: connection refused\n")
+			return nil, run.Outcome{Code: run.ExitFailure}
+		}
+		// The first host answers last, yet is printed first.
+		if host == "alpha" {
+			time.Sleep(50 * time.Millisecond)
+		}
+		return &proto.PsReport{NowUnixMs: 1, CPUs: 8, Load: "1.00"}, run.Outcome{}
+	}
+
+	stdout, stderr := open("out"), open("err")
+	if code := psCmd(nil, stdout, stderr, user, "/cfg.yml", query); code != run.ExitFailure {
+		t.Errorf("code = %d, want %d", code, run.ExitFailure)
+	}
+	if got, want := slurp("out"), "alpha: 8 CPUs, load 1.00\nno runs\n\ngamma: 8 CPUs, load 1.00\nno runs\n"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	if got := slurp("err"); got != "[sendaway] beta: connection refused\n" {
+		t.Errorf("stderr = %q", got)
+	}
+
+	ok := func(_ string, _ *os.File) (*proto.PsReport, run.Outcome) {
+		return &proto.PsReport{CPUs: 2}, run.Outcome{}
+	}
+	if code := psCmd(nil, open("out2"), open("err2"), user, "/cfg.yml", ok); code != 0 {
+		t.Errorf("all hosts answering: code = %d", code)
+	}
+
+	if code := psCmd(nil, open("out3"), open("err3"), &config.User{}, "/cfg.yml", ok); code != run.ExitFailure {
+		t.Errorf("no host: code = %d", code)
+	}
+	if got := slurp("err3"); got != "[sendaway] no host configured in /cfg.yml\n" {
+		t.Errorf("no host stderr = %q", got)
+	}
+	if code := psCmd([]string{"x"}, open("out4"), open("err4"), user, "/cfg.yml", ok); code != run.ExitFailure {
+		t.Errorf("bad args: code = %d", code)
+	}
+	if got := slurp("err4"); got != "[sendaway] usage error: ps takes only --all\n" {
+		t.Errorf("bad args stderr = %q", got)
+	}
+}
+
+func TestRunsCommitSuffix(t *testing.T) {
+	sha := "0123456789abcdef0123456789abcdef01234567"
+	ms := []runlog.Meta{
+		{ID: "r2", Host: "h", Argv: []string{"make", "test"}, Root: "/w", Commit: sha},
+		{ID: "r1", Host: "h", Argv: []string{"make"}, Root: "/w"},
+	}
+	var b bytes.Buffer
+	writeRuns(&b, ms, func(string) (string, bool) { return "x", true })
+	lines := strings.Split(strings.TrimSpace(b.String()), "\n")
+	if len(lines) != 2 || !strings.HasSuffix(lines[0], "make test  (commit 0123456789ab)") {
+		t.Errorf("commit run line: %q", lines)
+	}
+	if strings.Contains(lines[0], treeChangedNote) || strings.Contains(lines[1], "(commit") {
+		t.Errorf("lines: %q", lines)
 	}
 }

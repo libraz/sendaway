@@ -35,10 +35,13 @@ Commands:
   install-shims [names...]      link PATH shims and print the PATH line to add
   doctor                        check shims, rsync, the control directory and each remote host
   which <cmd...>                show where a command would run, the host and the forwarded variables
-  run <cmd...>                  run a command on the remote host, ignoring the rules
+  run [--commit <rev> [--overlay <path>]...] <cmd...>
+                                run a command on the remote host, ignoring the rules;
+                                with --commit, run that commit plus the overlay paths
   local <cmd...>                run a command locally, ignoring the rules
   fetch [--run <id>] <path...>  copy root-relative paths from the host into a run of this copy
   runs                          list recorded runs
+  ps [--all]                    show the runs and load on each configured host
   last [--run <id>]             summarize the latest run of this project, or the given run
   shell                         open a login shell in the project directory on the host
   forget                        remove the project's copy and state from the host
@@ -86,6 +89,8 @@ func command(args []string, stdout, stderr *os.File) int {
 		return fetchCmd(rest, stderr)
 	case "forget":
 		return forgetCmd(rest, stderr)
+	case "ps":
+		return psMain(rest, stdout, stderr)
 	case "shell":
 		err = shellCmd(rest)
 	case "runs":

@@ -7,8 +7,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/libraz/sendaway/internal/config"
 	"github.com/libraz/sendaway/internal/match"
+	"github.com/libraz/sendaway/internal/proto"
 	"github.com/libraz/sendaway/internal/run"
 	"github.com/libraz/sendaway/internal/shim"
 )
@@ -35,12 +38,12 @@ func shimMain(args []string) int {
 	if match.Decide(argv, proj.cfg.Remote, proj.cfg.Local) == match.Local {
 		return execMarked(argv, false)
 	}
-	return remoteRun(proj, argv)
+	return remoteRun(proj, argv, runOpts{})
 }
 
 // remoteRun runs argv on the host and ends the process as the command did.
 // It returns only a failure code.
-func remoteRun(proj *project, argv []string) int {
+func remoteRun(proj *project, argv []string, opts runOpts) int {
 	t, err := resolveTarget(proj)
 	if err != nil {
 		return fail(os.Stderr, err)
@@ -50,6 +53,9 @@ func remoteRun(proj *project, argv []string) int {
 		Params:   t.params(proj, os.Stderr),
 		Project:  proj.cfg,
 		Argv:     argv,
+		Commit:   opts.commit,
+		Overlays: opts.overlays,
+		Label:    label(proj.cfg, argv),
 		Cwd:      proj.cwd,
 		StateDir: t.state,
 		Environ:  os.Environ(),
@@ -60,6 +66,27 @@ func remoteRun(proj *project, argv []string) int {
 		return execMarked(argv, true)
 	}
 	return finish(o)
+}
+
+// label is the short description of argv the host shows in ps: the matching
+// remote rule as written, else the basename of argv[0]. It is made valid,
+// cleaned and then cut to proto.MaxLabelLen at a rune boundary.
+func label(cfg *config.Project, argv []string) string {
+	var s string
+	if i := match.Index(cfg.Remote, argv); i >= 0 {
+		s = strings.Join(cfg.Remote[i], " ")
+	} else if len(argv) > 0 && argv[0] != "" {
+		s = filepath.Base(argv[0])
+	}
+	s = proto.CleanText(strings.ToValidUTF8(s, "\uFFFD"))
+	if len(s) <= proto.MaxLabelLen {
+		return s
+	}
+	n := proto.MaxLabelLen
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // execUnmarked replaces the process with the real argv[0].
