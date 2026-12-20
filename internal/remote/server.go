@@ -83,6 +83,12 @@ type Server struct {
 	// freeSpace measures the bytes available on the filesystem holding a path;
 	// nil means statfs(2). Tests replace it.
 	freeSpace func(path string) (uint64, error)
+	// diskUsage measures the bytes a tree occupies on disk; nil means a walk
+	// summing allocated blocks. Tests replace it.
+	diskUsage func(root string) (uint64, error)
+	// usedSpace measures the bytes in use on the filesystem holding a path;
+	// nil means statfs(2). Tests replace it.
+	usedSpace func(path string) (uint64, error)
 }
 
 func (s *Server) pingTimeout() time.Duration { return orDefault(s.PingTimeout, DefaultPingTimeout) }

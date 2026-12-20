@@ -2,7 +2,9 @@ package remote
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -195,12 +197,171 @@ func (ss *session) ensureSpace(req *proto.Request, dir string) error {
 			return nil
 		}
 	}
+	ss.noteCopies(dir, rootDev, probe)
 	var clause string
 	if removed > 0 {
 		clause = fmt.Sprintf("; removed %d other %s", removed, plural(removed, "copy", "copies"))
 	}
 	return fmt.Errorf("remote disk low: %s free on %s, min_free is %s%s — clean build outputs in this project or lower min_free",
 		config.FormatSize(free), probe, config.FormatSize(minFree), clause)
+}
+
+// copiesMaxLines bounds the copies listed before a refusal.
+const copiesMaxLines = 5
+
+// copiesEntry is a sendaway copy on the filesystem being measured.
+type copiesEntry struct {
+	root    string
+	size    uint64
+	used    time.Time
+	inUse   bool
+	current bool
+}
+
+// usageBytes measures the disk space occupied by the tree at root.
+func (s *Server) usageBytes(root string) (uint64, error) {
+	if s.diskUsage != nil {
+		return s.diskUsage(root)
+	}
+	return usageWalk(root)
+}
+
+// usedBytes returns the bytes in use on the filesystem holding path.
+func (s *Server) usedBytes(path string) (uint64, error) {
+	if s.usedSpace != nil {
+		return s.usedSpace(path)
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, err
+	}
+	return blockBytes(st.Blocks-st.Bfree, st.Bsize), nil
+}
+
+// usageWalk sums allocated blocks under root without following symlinks or
+// crossing devices, counting each hard-linked file once. Entries that vanish
+// or cannot be read below root are skipped.
+func usageWalk(root string) (uint64, error) {
+	type inode struct {
+		dev devID
+		ino uint64
+	}
+	var total uint64
+	var rootDev devID
+	seen := map[inode]bool{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil {
+			var fi fs.FileInfo
+			if fi, err = d.Info(); err == nil {
+				st, ok := fi.Sys().(*syscall.Stat_t)
+				if !ok {
+					return fmt.Errorf("no stat data for %s", p)
+				}
+				var dev devID = st.Dev
+				if p == root {
+					rootDev = dev
+				} else if dev != rootDev {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if st.Nlink > 1 {
+					key := inode{dev, st.Ino}
+					if seen[key] {
+						return nil
+					}
+					seen[key] = true
+				}
+				total += uint64(st.Blocks) * 512 //nolint:gosec // st_blocks is never negative
+				return nil
+			}
+		}
+		if p != root && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.EACCES)) {
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		return err
+	})
+	return total, err
+}
+
+// copiesOn lists every sendaway copy with a record on rootDev whose root
+// exists, measured and sorted by size descending, then root ascending. A copy
+// whose root cannot be measured is left out.
+func (ss *session) copiesOn(curDir string, rootDev devID) []copiesEntry {
+	repos := filepath.Dir(curDir)
+	dirs, err := os.ReadDir(repos)
+	if err != nil {
+		return nil
+	}
+	var out []copiesEntry
+	for _, e := range dirs {
+		c, ok := ss.s.readCandidate(filepath.Join(repos, e.Name()))
+		if !ok {
+			continue
+		}
+		if _, err := os.Lstat(c.root); err != nil {
+			continue
+		}
+		if dev, err := deviceOf(nearestExisting(c.root)); err != nil || dev != rootDev {
+			continue
+		}
+		size, err := ss.s.usageBytes(c.root)
+		if err != nil {
+			continue
+		}
+		ent := copiesEntry{root: c.root, size: size, used: c.used, current: c.dir == curDir}
+		if !ent.current {
+			l, got, err := lock.TryAcquire(filepath.Join(c.dir, lockFile), newLockHolder("space probe"))
+			if err == nil && !got {
+				ent.inUse = true
+			}
+			if l != nil {
+				_ = l.Release()
+			}
+		}
+		out = append(out, ent)
+	}
+	slices.SortFunc(out, func(a, b copiesEntry) int {
+		return cmp.Or(cmp.Compare(b.size, a.size), cmp.Compare(a.root, b.root))
+	})
+	return out
+}
+
+// noteCopies tells which copies fill the filesystem of probe: the largest few,
+// then the outermost copies' total against the filesystem's used bytes.
+func (ss *session) noteCopies(curDir string, rootDev devID, probe string) {
+	list := ss.copiesOn(curDir, rootDev)
+	if len(list) == 0 {
+		return
+	}
+	ss.note("largest sendaway copies on this filesystem:")
+	for _, c := range list[:min(len(list), copiesMaxLines)] {
+		flags := ""
+		if c.inUse {
+			flags += ", in use"
+		}
+		if c.current {
+			flags += ", this copy"
+		}
+		ss.note(fmt.Sprintf("  %s  %s  (last used %s ago%s)",
+			config.FormatSize(c.size), c.root, formatAge(time.Since(c.used)), flags))
+	}
+	used, err := ss.s.usedBytes(probe)
+	if err != nil {
+		return
+	}
+	var sum uint64
+	for _, c := range list {
+		if !slices.ContainsFunc(list, func(o copiesEntry) bool { return o.root != c.root && within(c.root, o.root) }) {
+			sum += c.size
+		}
+	}
+	ss.note(fmt.Sprintf("sendaway copies hold %s of %s used on %s",
+		config.FormatSize(sum), config.FormatSize(used), probe))
 }
 
 // evict removes a copy and its state unless its lock is held, and reports

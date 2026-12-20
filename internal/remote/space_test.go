@@ -393,3 +393,113 @@ func TestRootRecordAndLowDiskExec(t *testing.T) {
 		t.Fatalf("exit %+v", e)
 	}
 }
+
+func TestLowDiskListsCopies(t *testing.T) {
+	t.Run("listing and sum", func(t *testing.T) {
+		e := newSpaceEnv(t)
+		now := time.Now()
+		sizes := map[string]uint64{}
+		add := func(rel string, size uint64, ago time.Duration) string {
+			root := e.path(rel)
+			dir := e.addCopy(root, root, now.Add(-ago))
+			sizes[root] = size * gib
+			return dir
+		}
+		add("proj", 50, time.Hour)
+		heldDir := add("a", 40, 3*time.Hour)
+		add("b", 30, 5*time.Hour)
+		add("c", 30, 48*time.Hour)
+		add("d", 10, 10*time.Minute)
+		add("a/inner", 5, 2*time.Hour)
+		add("e", 1, time.Hour)
+		l, err := lock.Acquire(context.Background(), filepath.Join(heldDir, lockFile), []byte("{}"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = l.Release() }()
+		e.srv.diskUsage = func(root string) (uint64, error) { return sizes[root], nil }
+		e.srv.usedSpace = func(string) (uint64, error) { return 200 * gib, nil }
+		dev, err := deviceOf(e.base)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		e.ss.noteCopies(e.curDir, dev, e.base)
+		want := []string{
+			"largest sendaway copies on this filesystem:",
+			"  50.0 GiB  " + e.path("proj") + "  (last used 1h ago, this copy)",
+			"  40.0 GiB  " + e.path("a") + "  (last used 3h ago, in use)",
+			"  30.0 GiB  " + e.path("b") + "  (last used 5h ago)",
+			"  30.0 GiB  " + e.path("c") + "  (last used 2d ago)",
+			"  10.0 GiB  " + e.path("d") + "  (last used 10m ago)",
+			"sendaway copies hold 161.0 GiB of 200.0 GiB used on " + e.base,
+		}
+		if got := e.notes(); !slices.Equal(got, want) {
+			t.Fatalf("notes = %q\nwant    %q", got, want)
+		}
+
+		e.srv.usedSpace = func(string) (uint64, error) { return 0, os.ErrInvalid }
+		e.ss.noteCopies(e.curDir, dev, e.base)
+		if got := e.notes(); len(got) != 6 || strings.HasPrefix(got[5], "sendaway copies hold") {
+			t.Fatalf("notes without used space = %q", got)
+		}
+	})
+	t.Run("before the refusal", func(t *testing.T) {
+		e := newSpaceEnv(t)
+		cur := e.path("proj")
+		e.addCopy(cur, cur, time.Now().Add(-time.Hour))
+		other := e.path("other")
+		dir := e.addCopy(other, other, time.Now().Add(-2*time.Hour))
+		l, err := lock.Acquire(context.Background(), filepath.Join(dir, lockFile), []byte("{}"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = l.Release() }()
+		e.srv.diskUsage = func(root string) (uint64, error) {
+			if root == other {
+				return 3 * gib, nil
+			}
+			return 2 * gib, nil
+		}
+		e.srv.usedSpace = func(string) (uint64, error) { return 10 * gib, nil }
+
+		err = e.ensure(cur, int64(100*gib))
+		wantErr := "remote disk low: 1.0 GiB free on " + cur + ", min_free is 100.0 GiB — clean build outputs in this project or lower min_free"
+		if err == nil || err.Error() != wantErr {
+			t.Fatalf("err = %v\nwant  %s", err, wantErr)
+		}
+		want := []string{
+			"largest sendaway copies on this filesystem:",
+			"  3.0 GiB  " + other + "  (last used 2h ago, in use)",
+			"  2.0 GiB  " + cur + "  (last used 1h ago, this copy)",
+			"sendaway copies hold 5.0 GiB of 10.0 GiB used on " + cur,
+		}
+		if got := e.notes(); !slices.Equal(got, want) {
+			t.Fatalf("notes = %q\nwant    %q", got, want)
+		}
+	})
+}
+
+func TestUsageWalk(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "f"), make([]byte, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	one, err := usageWalk(root)
+	if err != nil || one == 0 {
+		t.Fatalf("usageWalk = %d, %v", one, err)
+	}
+	if err := os.Link(filepath.Join(root, "f"), filepath.Join(root, "g")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/", filepath.Join(root, "s")); err != nil {
+		t.Fatal(err)
+	}
+	two, err := usageWalk(root)
+	if err != nil || two < one || two > one+64*1024 {
+		t.Fatalf("with a hard link and a symlink: %d, %v; before: %d", two, err, one)
+	}
+	if _, err := usageWalk(filepath.Join(root, "missing")); err == nil {
+		t.Error("a missing root must fail")
+	}
+}
