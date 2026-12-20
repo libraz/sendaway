@@ -2,7 +2,7 @@
 
 ビルドホストは、ssh 経由で到達する Linux マシンです。`sendaway remote-exec` を必要なときに起動し、プロジェクトのコマンドを実行します。デーモンは不要です。
 
-![プロジェクトはホストでも同じ絶対パス（スロットのコピーは `<root>.slot-<n>`）に置かれ、コマンドはログインシェルの下で起動されます。環境変数はホストの HOME・USER・LOGNAME・SHELL・PATH、除外を経た転送変数、SENDAWAY_PASSTHROUGH=1 からゼロから組み立てられ、転送した値はプロファイルの設定より優先されます。](../images/host-launch-ja.svg)
+![プロジェクトはホストでも同じ絶対パス（スロットのコピーは `<root>.slot-<n>`）に置かれ、コマンドはログインシェルの下で起動されます。環境変数はホストの HOME・USER・LOGNAME・SHELL・PATH、除外を経た転送変数、SENDAWAY_PASSTHROUGH=1、実行のステータスファイルのパスを入れた SENDAWAY_STATUS からゼロから組み立てられ、転送した値はプロファイルの設定より優先されます。](../images/host-launch-ja.svg)
 
 ## 要件
 
@@ -51,3 +51,19 @@
 shim のプローブは、プロジェクトが使うコマンドだけでなく、shim ディレクトリにあるすべての shim が対象です。ホストにインストールされていないツールの shim は、`<host>: <name>: not found; a run that sends <name> here fails` を警告として報告します。ホストが受け持つのはそこへ振り分けたプロジェクトだけなので、警告では doctor は失敗しません。そのコマンドをこのホストへ送るプロジェクトがあるなら、ツールをインストールしてください。
 
 doctor は、ホストの rsync、親パス、sshd の設定、sudo 権限を確認しません。これらは上のチェックリストの対象です。
+
+## sendaway がホストに残すもの
+
+| パス | 作成するもの | 削除するもの |
+|---|---|---|
+| `/usr/local/bin/sendaway` | 運用者 | 運用者 |
+| プロジェクトルートの存在しない祖先ディレクトリ（`mkdir -p`） | 同期 | なし |
+| `<root>` と `<root>.slot-<n>`。`.git` を含む（ワークステーションから同期され、ホスト上で最小限の `.git/config` が書かれます。`--commit` の実行では `.git/HEAD` と `.git/index` はエクスポートのものです）。コマンドの作業ディレクトリに必要なディレクトリも含む | 同期、remote-exec | `sendaway forget`、`min_free` による退避 |
+| `${XDG_STATE_HOME:-~/.local/state}/sendaway/repos/` | remote-exec | なし |
+| `repos/<hash>/`（`root`、`manifest`、`prepare.json`、`mtimes.json`、`lock`、`status/` を含む） | remote-exec | `sendaway forget`、退避 |
+| `repos/<hash>/status/` のファイル | コマンド（`SENDAWAY_STATUS` 経由） | remote-exec（各実行の開始時と終了時） |
+| 強制終了されたプロセスが残した一時ファイル（`repos/<hash>/` の `.<name>.tmp-*`、コピー内の rsync の一時ファイル） | remote-exec、rsync | `sendaway forget`、退避（`.git` の下のものは次の同期でも削除されます） |
+
+`<hash>` は 1 つのコピーを識別し、その中の `root` がコピーのパスを示します。ホストにあるそれ以外のもの、たとえば `~/.config/ccache/ccache.conf` や `~/.cache/go-build` は、sendaway が起動したビルドツールか運用者が作ったものです。sendaway がそれを作ることも削除することもありません。
+
+`sendaway ps --all` は、ホストにあるコピーを、最後に使われた時刻とともに一覧します（[コマンドリファレンス](cli.md#ps)を参照）。

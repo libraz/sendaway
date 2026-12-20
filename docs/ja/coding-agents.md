@@ -29,6 +29,7 @@ Tests that need secret files run with `sendaway local <cmd>`.
 
 ![sendaway が実行に加える stderr の行の構成です。ホスト、OS とアーキテクチャ、同期時間を示す開始行、送らなかったファイルの行、接頭辞のないコマンド出力、変更警告、そして最後の行としてホスト、終了コード、所要時間、実行 ID、ログのパスを示すトレーラーが並びます。](../images/trailer-ja.svg)
 
+- 開始行は実行 ID で終わります（`build01 linux-amd64 · sync 0.42s · run r-20250101-120000-ab12`）。そのためセッションは、コマンドの実行中でも自分の ID が分かり、`sendaway ps` でその実行を探せます。
 - トレーラーは stderr の最後の行です。`exit N` はコマンド自身の終了コードで、エージェントのシェルが見る値と同じです。`killed by signal N` は、コマンドがシグナルで死んだことを表します。
 - トレーラーのない終了コード 125 は sendaway 自身の失敗です。最後の `[sendaway]` 行に理由が書かれます（例：`connection lost during run — result unknown`）。コマンド自身が 125 で終了した場合は、`exit 125` と書かれたトレーラーが出ます。
 - `sendaway last` は、コマンド、ホスト、時刻、結果、変更されたファイル、`output.log` のパスを表示します。ログには実行の出力がすべて入っています。
@@ -58,10 +59,36 @@ stdout と stderr が同じファイルへ向かう場合、sendaway はコマ�
 
 エージェントのコマンドを Ctrl-C やシグナルで止めると、cancel がホストに送られ、ホストがコマンドのプロセスグループを停止します（SIGINT、猶予の 5 秒の後に SIGKILL）。shim にシグナルを送らず、シェルごと強制終了した場合は、ping が 30 秒途絶えた時点で、ホストが切断に気付きます。
 
+## 1 つのツリーとホストを複数のセッションで使う
+
+作業ツリーを共有するセッションは、どの実行でも互いのコミットされていない編集が見えます。コミットされたものを検証するには、セッションがそのコミットを実行し、その上で自分が変更した少数のファイルを指定します。
+
+```sh
+sendaway run --commit HEAD --overlay src/parser.c -- make test
+```
+
+ホストが受け取るのは、`HEAD` のツリーと作業ツリーの `src/parser.c` だけで、ほかのセッションが編集したものは届きません。ホストに到達できないとき、コミットの実行はローカル実行へフォールバックしません。ローカル実行は作業ツリーをテストしてしまうためです。shim は `--commit` を受け付けません。コミットの実行は、必ず明示的な `sendaway run` で行います。[コマンドリファレンス](cli.md#コミットの実行)を参照してください。
+
+`sendaway ps` は、各ホストが何を実行していて、どれだけ負荷がかかっているかを、すべてのセッションとプロジェクトを通して表示します。
+
+```
+build01: 32 CPUs, load 18.20
+RUN                     ELAPSED  COMMAND     COPY                                   STATUS
+r-20261220-101500-ab12  12m4s    make test*  /Users/alice/Projects/formulon.slot-2  stage 4/12: ctest
+```
+
+`RUN` 列は、セッションの開始行にある ID と一致します。進行状況を公開するには、長いスクリプトが `SENDAWAY_STATUS` が指すファイルに 1 行書きます。
+
+```sh
+if [ -n "${SENDAWAY_STATUS:-}" ]; then printf '%s\n' "stage 3/12: unit tests" > "$SENDAWAY_STATUS" 2>/dev/null || :; fi
+```
+
+ガードがあるので、ローカル実行でもこの行は無害で、書き込みに失敗してもビルドは失敗しません。`ps` が表示するのは最後に書かれた行で、実行が終わると消えます。別の長い実行を始める前に、`sendaway ps` で空きのある[スロット](configuration.md#slots)やホストを選べます。
+
 ## ローカルに留まるコマンド
 
 ルールはコマンドラインで判断するので、エージェントはこれらを特別な処理なしで実行できます。
 
 - `local:` のルールは `remote:` より優先され、フォーマッタ、リンタ、依存関係のインストールをワークステーション上に留めます。
 - `sendaway local <command>` は、シークレットのファイルや無視されたファイルを必要とするテストのために、ローカル実行を強制します。
-- `sendaway run <command>` は、ルールにかかわらずリモート実行を強制します。
+- `sendaway run <command>` は、ルールにかかわらずリモート実行を強制し、`sendaway run --commit <rev> <command>` はコミットに対して同じことをします。

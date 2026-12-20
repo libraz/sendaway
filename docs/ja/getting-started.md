@@ -103,10 +103,10 @@ make test
 sendaway は、コマンド自身の出力の合間に、`[sendaway]` で始まる行を追加します。すべて stderr に出ます。最初の行は、同期が終わった時点で現れます。
 
 ```
-[sendaway] build01 linux-amd64 · sync 0.42s
+[sendaway] build01 linux-amd64 · sync 0.42s · run r-20250101-120000-ab12
 ```
 
-ホスト名、ホストの OS とアーキテクチャ、同期にかかった時間を表します。最後の行はトレーラーです。
+ホスト名、ホストの OS とアーキテクチャ、同期にかかった時間、実行 ID を表します。実行 ID は、コマンドの実行中に `sendaway ps` にも表示されます。最後の行はトレーラーです。
 
 ```
 [sendaway] build01 exit 0 · 42.3s · run r-20250101-120000-ab12 · log /Users/you/.local/state/sendaway/runs/r-20250101-120000-ab12/output.log

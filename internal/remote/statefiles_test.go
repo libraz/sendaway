@@ -99,4 +99,10 @@ func TestHostStateFiles(t *testing.T) {
 			t.Errorf("state directory holds %q, docs/en/build-host.md lists %q", got, want)
 		}
 	})
+	t.Run("ja", func(t *testing.T) {
+		want := documentedStateNames(t, filepath.Join("..", "..", "docs", "ja", "build-host.md"))
+		if !slices.Equal(got, want) {
+			t.Errorf("state directory holds %q, docs/ja/build-host.md lists %q", got, want)
+		}
+	})
 }

@@ -11,7 +11,7 @@ sendaway が追加する行はすべて `[sendaway] ` で始まり、stderr に�
 | 行 | 出る場面 |
 |---|---|
 | `waiting for lock (held by: <argv>, <time>, run <id>)` | プロジェクトの同じコピー（主コピーまたは同じ[スロット](configuration.md#slots)）の別の実行がローカルロックを保持しているとき。保持者の記録が読めない場合は `waiting for lock (held by unknown)`。 |
-| `waiting for remote lock (held by run <id>, <time>)` | ホスト側のそのコピーのロックが、たとえば別のワークステーションによって保持されているとき。読めない場合と、`fetch` や `forget` が保持している場合は `... (held by unknown)`。 |
+| `waiting for remote lock (held by run <id>, <label>, <time>)` | ホスト側のそのコピーのロックが、たとえば別のワークステーションや、このワークステーション上の別のセッションによって保持されているとき。`<label>` は一致した `remote:` ルールかコマンドの名前。`fetch`、`forget`、退避が保持している場合、行は `(held by <fetch\|forget\|evict>, <time>)`。保持者にラベルがなければ `(held by run <id>, <time>)`、記録を読めなければ `(held by unknown)`。名前が挙がる保持者は、少し前に終わった実行かもしれない（[FAQ](faq.md#ロックの待機)を参照）。 |
 | `remote clock differs from local by <d>; make may misjudge mtimes` | 時計の差が 2 秒を超えたとき。 |
 | `remote state missing; locally deleted files may linger — run 'sendaway forget' to start clean` | ホストにプロジェクトのディレクトリはあるが、前回の push の記録がないとき。 |
 | `previous sync to this copy did not finish; build outputs may be stale — run 'sendaway forget' to start clean` | このコピーに最後に push したホストのセッションが、調整した更新時刻を記録する前に終わったとき（たとえばホストのプロセスが強制終了されたとき）。コピーに、ソースより古いビルド生成物が残っている可能性がある。 |
@@ -19,7 +19,8 @@ sendaway が追加する行はすべて `[sendaway] ` で始まり、stderr に�
 | `cannot measure free space on <path>: <error>` | ホストが空き容量を読めなかったとき。`min_free` のチェックなしで実行は続く。 |
 | `freed <size> (removed <root>, last used <age> ago)` | `min_free` に届くよう、ホストが使われていないコピー（ほかのプロジェクトのもの、またはこのプロジェクト自身のスロット）を削除したとき。削除したコピーごとに 1 行。 |
 | `largest sendaway copies on this filesystem:` と、それに続く最大 5 行の `  <size>  <root>  (last used <age> ago[, in use][, this copy])`、および `sendaway copies hold <size> of <size> used on <path>` | 空き容量不足でホストが拒否する前に表示され、何がファイルシステムを使っているかを示す。そのファイルシステム上のすべての sendaway のコピーを、大きい順（同じサイズなら root 順）に載せる。`in use` はロックが保持されているコピー、`this copy` はこのプロジェクト自身のコピー。最後の行は最も外側のコピーだけを合計し、使用量を読めないときは出ない。 |
-| `<host> <os>-<arch> · sync <s>s` | push の完了後に 1 回出る開始行。`<os>-<arch>` はホストのもので、たとえば `linux-amd64`。スロットでは、ホストの部分が `<host> slot <n>` になる。 |
+| `<host> <os>-<arch> · sync <s>s · run <id>` | push の完了後に 1 回出る開始行。`<os>-<arch>` はホストのもので、たとえば `linux-amd64`。スロットでは、ホストの部分が `<host> slot <n>` になる。実行 ID は、トレーラーと `sendaway ps` の `RUN` 列にあるものと同じ。 |
+| `commit <sha>` または `commit <sha> with overlays: <paths>` | `sendaway run --commit` の実行で、開始行の直後に出る。`<sha>` は先頭 12 桁。名前が出るオーバーレイのファイルは最大 5 つで、残りは `, and <n> more`。 |
 | `some files vanished during sync` | 転送中にファイルが消えたと rsync が報告したとき。 |
 | `not sent (secret-like): <path>, ...` | シークレットのルールまたは `exclude:` で送られなかったファイル。 |
 | `tree is <x> MiB, over 256 MiB; largest: <path> (<x> MiB), ...` | マニフェストが 256 MiB を超えたとき。大きい順に 5 つのファイル名を挙げる。 |
@@ -30,7 +31,9 @@ sendaway が追加する行はすべて `[sendaway] ` で始まり、stderr に�
 | `artifacts not collected: <path> (<reason>), ...` | 失敗した実行の後、artifacts が拒否されたとき（`symlink`、`elf`、`macho`、`pe`、`ar`、`limit`）。コピー自体が失敗した場合は `artifacts not collected: <error>`。 |
 | `remote run modified <n> synced files (not copied back): <paths> … and <k> more — add this target to local: or list the files in pull:` | コマンドが、回収されていない同期済みファイルを変更、置換、削除したとき。挙げるパスは最大 5 つで、`… and <k> more` は 5 つを超える場合にだけ付く。 |
 | `<host> exit <n> · <s>s · run <id> · log <path>` | トレーラー。コマンドがシグナルで死んだ場合は、`exit <n>` が `killed by signal <n>` に置き換わる。`<path>` は実行の `output.log`。スロットでは、ホストの部分が `<host> slot <n>` になる。 |
+| `pulled files are in <dir>` | `pull:` のファイルを回収した `--commit` の実行が成功した後に出る。ファイルはプロジェクトのツリーではなく `<dir>` に保存される。 |
 | `prune run records: <error>` | 実行自身の記録を書いたあと、古い[実行記録](how-it-works.md#9-実行記録)の削除に失敗した。 |
+| `prune exports: <error>` | コミットの実行のローカルのエクスポートの削除に失敗した。実行自身の結果には影響しない。 |
 
 トレーラーは、完了した実行の最後の行です。中断された後にも出力され、その場合は shim を中断したシグナルについて `killed by signal <n>` となります。
 
@@ -40,12 +43,22 @@ sendaway が追加する行はすべて `[sendaway] ` で始まり、stderr に�
 |---|---|
 | `<host> unreachable (<reason>), running locally` | ホストが応答する前にネットワーク経路が失敗したため、コマンドを下げた優先度でローカル実行する。`<reason>` は `Could not resolve hostname`、`Connection timed out`、`Operation timed out`、`No route to host`、`Connection refused`、`Network is unreachable` のいずれか。 |
 
+`sendaway run --commit` の実行はフォールバックしません。下の失敗の行を参照してください。
+
 ## 失敗の行（終了コード 125）
 
 失敗した実行は、次のいずれかを最後の行として表示し、終了コード 125 で終わります。トレーラーは出力されません。`pull` の行はコマンドが成功した後に出るので、末尾に `— the command exited 0 · run <id> · log <path>` が付きます。
 
 | 行 | 原因 |
 |---|---|
+| `usage error: <detail>` | `run` または `ps` への引数が誤っている。たとえば `--commit needs a revision`、`--overlay needs --commit`、`unknown run option "<arg>"`。`run` の場合は[コマンドリファレンス](cli.md#run)にある。 |
+| `--commit <rev>: not a commit` | `<rev>` がコミットでない、または空。 |
+| `overlay "<path>" matches no file in the working tree or the commit` | 何も選ばないオーバーレイ。ほかのオーバーレイの失敗は `overlay "<path>" is not a clean root-relative path`、`overlay "<path>": <git error>`、`overlay "<a>" needs "<b>", which is a file in the commit; overlay "<b>" as well`。 |
+| `cwd <path> does not exist in commit <sha>` | 追跡済みまたは無視されていないファイルがあるのにコミットにはないディレクトリからの `--commit` の実行。 |
+| `commit <sha> has paths that differ only in case ("<a>", "<b>"), and <dir> is case-insensitive` | 大文字小文字を区別しないファイルシステムでは、ローカルのエクスポートがファイルを失ってしまう `--commit` の実行。 |
+| `export: <error>` | コミットのローカルのエクスポートを準備できなかった。たとえば LFS オブジェクトがない。 |
+| `<host> unreachable (<reason>); a --commit run does not fall back to a local run` | ホストが応答する前に到達できなかった。 |
+| `sync failed: files vanished from the export` | 同期中に `--commit` の実行のエクスポートのファイルが消えた。 |
 | `<file>:<line>: <message>` | `.sendaway.yml` かユーザー設定が不正。たとえば `slots must be a whole number from 0 to 8`。 |
 | `SENDAWAY_SLOT=<n> is not enabled: slots is <N> in .sendaway.yml` | `SENDAWAY_SLOT` が、プロジェクトの有効にしていないスロットを指している。 |
 | `SENDAWAY_SLOT="<value>" is not a slot number` | `SENDAWAY_SLOT` が 0 以上の整数でない。 |
@@ -75,6 +88,8 @@ sendaway が追加する行はすべて `[sendaway] ` で始まり、stderr に�
 | `cancelled` | ホストがセッションを停止した（cancel、接続の切断、ping が 30 秒途絶えた場合）。 |
 | `record run: <error>` | 実行の `meta.json` を書き込めなかった。 |
 | ssh 自身のメッセージ | hello の前に、フォールバックの対象でない理由で接続が失敗した。たとえば `Permission denied (publickey).` や `Host key verification failed.`。ssh の stderr がそのまま表示される。空の場合、行は `remote-exec exited <n> without a result` になる。 |
+
+`sendaway ps` は、問い合わせられなかったホストごとに `[sendaway] <host>: <reason>` を表示します。文言は実行と同じです（`protocol mismatch: ...`、ssh のメッセージ）。ほかのホストを表示した後、終了コード 125 で終わります。ユーザー設定にホストがなければ `no host configured in <path>` で失敗します。
 
 実行以外のコマンドも、失敗時は同じ `[sendaway] <message>` の形で表示します。たとえば `[sendaway] fetch failed: <error>`、`[sendaway] no runs recorded`（プロジェクトの外での `last`）、`[sendaway] unknown command "<name>" (see 'sendaway help')` です。
 
