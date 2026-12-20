@@ -94,6 +94,9 @@ func matchesAny(name string, requested []string) bool {
 
 // dropReason returns why a variable must not be forwarded, or "" if it may be.
 func dropReason(name, value, home string) string {
+	if strings.HasPrefix(name, "SENDAWAY_") {
+		return "sendaway's own variable"
+	}
 	if isSecretName(name) {
 		return "secret-like name"
 	}

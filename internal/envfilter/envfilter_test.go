@@ -62,3 +62,27 @@ func TestEnvForward(t *testing.T) {
 		t.Errorf("Dropped = %v, want %v", res.Dropped, wantDropped)
 	}
 }
+
+func TestDropSendawayVars(t *testing.T) {
+	environ := []string{
+		"SENDAWAY_STATUS=running",
+		"SENDAWAY_PASSTHROUGH=1",
+		"SENDAWAYX=kept",
+	}
+	requested := []string{"SENDAWAY_STATUS", "SENDAWAY_PASSTHROUGH", "SENDAWAYX"}
+
+	res := Select(environ, "/Users/dev", requested)
+
+	wantEnv := map[string]string{"SENDAWAYX": "kept"}
+	if !maps.Equal(res.Env, wantEnv) {
+		t.Errorf("Env = %v, want %v", res.Env, wantEnv)
+	}
+
+	wantDropped := []Dropped{
+		{"SENDAWAY_PASSTHROUGH", "sendaway's own variable"},
+		{"SENDAWAY_STATUS", "sendaway's own variable"},
+	}
+	if !slices.Equal(res.Dropped, wantDropped) {
+		t.Errorf("Dropped = %v, want %v", res.Dropped, wantDropped)
+	}
+}
