@@ -6,11 +6,15 @@ Terms used across these pages, in alphabetical order. Each entry links to the pa
 
 **build host** — The Linux machine reached over ssh that runs the commands. It needs the `sendaway` binary in `/usr/local/bin` and no daemon. [Build host](build-host.md)
 
+**commit run** — `sendaway run --commit <rev>`: a run of a commit's tree, plus the working-tree state of any overlay paths, instead of the working tree. It never falls back to a local run. [Command reference](cli.md#running-a-commit)
+
 **control socket** — The ssh `ControlMaster` socket under `${XDG_STATE_HOME:-~/.local/state}/sendaway/cm/` that keeps a connection open for ten minutes so later runs reconnect quickly. It is keyed on the alias and the configuration `ssh -G` resolves for it. [How it works](how-it-works.md#4-session)
 
 **doctor** — `sendaway doctor`, which checks the shims, the local rsync, the control directory and each configured host, printing `ok`, `warn` or `FAIL` per check. [Command reference](cli.md#doctor)
 
 **exclude** — Root-relative paths listed in `exclude:` that are never sent. They join the secret set. [Configuration](configuration.md#exclude)
+
+**export** — The local, per-copy tree that a commit run prepares under `${XDG_STATE_HOME:-~/.local/state}/sendaway/exports/` and syncs from. It is updated in place, removed by `sendaway forget` and deleted after 14 days without use. [Command reference](cli.md#running-a-commit)
 
 **fallback** — Running the command locally because the network path to the host failed before the host answered. Authentication and host-key failures never fall back. [How it works](how-it-works.md#10-fallback)
 
@@ -24,6 +28,8 @@ Terms used across these pages, in alphabetical order. Each entry links to the pa
 
 **min_free** — The free space the host must keep on the filesystem holding the project before a run starts. Below it, the host removes other copies (other projects and this project's idle slots), least recently used first. [Configuration](configuration.md#min_free)
 
+**overlay** — A root-relative path given to `--overlay`. In a commit run its working-tree state, including deletions, replaces the commit's. [Command reference](cli.md#running-a-commit)
+
 **passthrough** — `SENDAWAY_PASSTHROUGH`. When it is set, a shim execs the real binary without consulting the rules. sendaway sets it when a command runs locally because of a `local:` match, no match, `sendaway local` or the fallback, and for the remote command, so the commands those start stay where they are. [How it works](how-it-works.md#1-decision)
 
 **prepare rule** — An entry under `prepare:` that runs a setup command on the host before the command, only when the content hash of its `when` files changed. [Configuration](configuration.md#prepare)
@@ -33,6 +39,8 @@ Terms used across these pages, in alphabetical order. Each entry links to the pa
 **project root** — The directory holding `.sendaway.yml`, which must also be the git top level. It is synced to the same absolute path on the host, or to `<root>.slot-<n>` for a slot. [Configuration](configuration.md#finding-the-file)
 
 **protocol** — The version of the framed protocol between the shim and `remote-exec`. Both ends must report the same number in `sendaway version`. [Command reference](cli.md#version)
+
+**ps** — `sendaway ps`, which lists the runs, copies and load of every configured host. A run's one-line progress comes from the file named by `SENDAWAY_STATUS`. [Command reference](cli.md#ps)
 
 **pull** — Root-relative paths listed in `pull:` and copied back into the same place in the local tree after the command exits with 0. Symlinks, native binaries and archives are refused. [Configuration](configuration.md#pull)
 
@@ -56,7 +64,7 @@ Terms used across these pages, in alphabetical order. Each entry links to the pa
 
 **slot** — An extra copy of the project on the host at `<root>.slot-<n>`, with its own lock, tree and build outputs, enabled by `slots:` and chosen with `SENDAWAY_SLOT`. [Configuration](configuration.md#slots)
 
-**start line** — The first `[sendaway]` line of a run, printed once the push is done: `[sendaway] build01 linux-amd64 · sync 0.42s`. [Output and exit codes](output-and-exit-codes.md#lines-of-a-normal-run)
+**start line** — The first `[sendaway]` line of a run, printed once the push is done: `[sendaway] build01 linux-amd64 · sync 0.42s · run r-20250101-120000-ab12`. [Output and exit codes](output-and-exit-codes.md#lines-of-a-normal-run)
 
 **trailer** — The last line of a completed run: `[sendaway] <host> exit N · <time> · run <id> · log <path>`, with `killed by signal N` in place of `exit N` after a signal death. A run that fails inside sendaway prints no trailer and exits with 125. [Output and exit codes](output-and-exit-codes.md)
 

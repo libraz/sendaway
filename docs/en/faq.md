@@ -8,7 +8,7 @@
 - A process that calls `setsid` itself leaves the command's process group and is not stopped on interruption.
 - One run per project at a time, unless the project enables [`slots`](configuration.md#slots). Others wait for the lock.
 - sendaway does not authenticate to private package registries, and does not send tokens in `.npmrc` or `.yarnrc.yml`.
-- The synced tree is the working tree as of the start of the run. Files created on the host by the command stay there (ignored build directories survive between runs) but do not return unless listed in `pull:` or `artifacts:`.
+- The synced tree is the working tree as of the start of the run, or with `sendaway run --commit` the commit plus the overlay paths. Files created on the host by the command stay there (ignored build directories survive between runs) but do not return unless listed in `pull:` or `artifacts:`.
 
 ## The host is unreachable, or the run fails at connection
 
@@ -28,7 +28,9 @@
 
 ## Waiting for a lock
 
-`waiting for lock (held by: ...)` means another run in the same copy of the project (the main copy or the same slot), on this workstation, holds the lock. `waiting for remote lock (held by run <id>, ...)` means the host's lock for that copy is held, typically by a run from another workstation. `waiting for remote lock (held by unknown)` appears when `fetch` or `forget` holds it, since they carry no run id. The wait ends when the holder finishes or dies; the kernel releases the lock when the process exits. Ctrl-C ends the wait. `sendaway runs` shows what is recorded.
+`waiting for lock (held by: ...)` means another run in the same copy of the project (the main copy or the same slot), on this workstation, holds the lock. `waiting for remote lock (held by run <id>, <label>, <time>)` means the host's lock for that copy is held, by a run from another workstation or another session; `<label>` is the `remote:` rule or command name that run was started with, and `<time>` how long ago it took the lock. `sendaway ps` lists the same runs by id. `waiting for remote lock (held by fetch, <time>)` appears when `fetch` holds it, and likewise for `forget` and an eviction, since they carry no run id. `(held by unknown)` means the holder record could not be read.
+
+The run named can be one that finished a moment ago. A status probe by `sendaway ps` takes the lock for an instant, and a run that asks for the lock at that moment retries once before it prints the note, so the note appears only when both attempts overlap with the probe, and then it names the run that last held the lock. The wait ends when the holder finishes or dies; the kernel releases the lock when the process exits. Ctrl-C ends the wait. `sendaway runs` shows what is recorded.
 
 ## Clock skew
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 300" width="960" height="300" role="img" aria-labelledby="sa-trl-t sa-trl-d">
   <title id="sa-trl-t">The lines a run adds to stderr</title>
-  <desc id="sa-trl-d">A terminal excerpt of one run. Lines that sendaway adds start with [sendaway]. The start line, build01 linux-amd64 · sync 0.42s, names the host, the host's OS and architecture, and the sync time. A not sent (secret-like) line lists withheld files such as .env. The command's own output follows unprefixed. When the command changed synced files that were not collected, a remote run modified 2 synced files (not copied back) warning names them. The trailer, build01 exit 1 · 42.3s · run r-20250101-120000-ab12 · log followed by the path of output.log, gives the host, the exit code or killed by signal N, the duration, the run id and the log path. All [sendaway] lines go to stderr, the trailer is the last line, and sendaway last prints the same run record.</desc>
+  <desc id="sa-trl-d">A terminal excerpt of one run. Lines that sendaway adds start with [sendaway]. The start line, build01 linux-amd64 · sync 0.42s · run r-20250101-120000-ab12, names the host, the host's OS and architecture, the sync time and the run id. A not sent (secret-like) line lists withheld files such as .env. The command's own output follows unprefixed. When the command changed synced files that were not collected, a remote run modified 2 synced files (not copied back) warning names them. The trailer, build01 exit 1 · 42.3s · run r-20250101-120000-ab12 · log followed by the path of output.log, gives the host, the exit code or killed by signal N, the duration, the run id and the log path. All [sendaway] lines go to stderr, the trailer is the last line, and sendaway last prints the same run record.</desc>
 
   <style>
     .bg    { fill:#f7f5f1 }
@@ -40,7 +40,7 @@
 
   <!-- terminal excerpt (stderr and stdout interleaved) -->
   <rect class="chip" x="168" y="46" width="768" height="160" rx="7"/>
-  <text class="code" x="182" y="68" xml:space="preserve"><tspan class="mono" style="font-size:11px">[sendaway]</tspan> build01 linux-amd64 · sync 0.42s</text>
+  <text class="code" x="182" y="68" xml:space="preserve"><tspan class="mono" style="font-size:11px">[sendaway]</tspan> build01 linux-amd64 · sync 0.42s · run r-20250101-120000-ab12</text>
   <text class="code" x="182" y="88" xml:space="preserve"><tspan class="mono" style="font-size:11px">[sendaway]</tspan> not sent (secret-like): .env</text>
   <text class="code" x="182" y="108">cc -O2 -c src/gen.c -o build/gen.o</text>
   <text class="code" x="182" y="126">tests/parse.c:41: expected 3, got 2</text>
@@ -64,6 +64,8 @@
   <text class="s" x="344.2" y="35" text-anchor="middle">host os-arch</text>
   <path class="ln" d="M401.5,57 V53 H465.7 V57 M433.6,53 V40"/>
   <text class="s" x="433.6" y="35" text-anchor="middle">sync time</text>
+  <path class="ln" d="M486.5,57 V53 H655.5 V57 M571.0,53 V40"/>
+  <text class="s" x="571.0" y="35" text-anchor="middle">run id</text>
 
   <!-- trailer fields -->
   <path class="ln" d="M255.8,192 V196 H300.2 V192 M278.0,196 V219"/>

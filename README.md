@@ -19,10 +19,10 @@
 
 - **Transparent routing** — rules in `.sendaway.yml` match the command line (`[make]`, `[go, test]`); `local:` wins over `remote:`. [Configuration](https://github.com/libraz/sendaway/blob/main/docs/en/configuration.md)
 - **Faithful results** — stdout and stderr order, exit codes and fatal signals come back as a local run would produce them. Ctrl-C and SIGTERM stop the remote process group. [How it works](https://github.com/libraz/sendaway/blob/main/docs/en/how-it-works.md)
-- **Git-defined sync** — the files sent are those git tracks or does not ignore. Secret-looking files, `.git/config`, and `.npmrc` or `.yarnrc.yml` files that hold tokens are never sent. [Security](https://github.com/libraz/sendaway/blob/main/docs/en/security.md)
+- **Git-defined sync** — the files sent are those git tracks or does not ignore, or with `sendaway run --commit <rev>` a commit's tree plus chosen overlay paths. Secret-looking files, `.git/config`, and `.npmrc` or `.yarnrc.yml` files that hold tokens are never sent. [Security](https://github.com/libraz/sendaway/blob/main/docs/en/security.md)
 - **Per-project hosts** — `~/.config/sendaway/config.yml` maps project paths to ssh host aliases, so hosts and addresses stay out of repositories. [Configuration](https://github.com/libraz/sendaway/blob/main/docs/en/configuration.md#user-configuration)
 - **Local fallback** — if the host is unreachable (name resolution, timeout, refused, no route), the command runs locally with a notice. Auth and host-key failures do not fall back. [Output and exit codes](https://github.com/libraz/sendaway/blob/main/docs/en/output-and-exit-codes.md)
-- **Run records** — every run keeps its output and metadata; `sendaway last` summarizes the latest. [Command reference](https://github.com/libraz/sendaway/blob/main/docs/en/cli.md)
+- **Run records** — every run keeps its output and metadata; `sendaway last` summarizes the latest, and `sendaway ps` shows what each host is running. [Command reference](https://github.com/libraz/sendaway/blob/main/docs/en/cli.md)
 
 ## Installation
 

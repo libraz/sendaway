@@ -11,7 +11,7 @@ In the order they appear.
 | Line | When |
 |---|---|
 | `waiting for lock (held by: <argv>, <time>, run <id>)` | Another run in the same copy of the project (the main copy or the same [slot](configuration.md#slots)) holds the local lock. `waiting for lock (held by unknown)` when the holder record is unreadable. |
-| `waiting for remote lock (held by run <id>, <time>)` | The host's lock for the copy is held, for example by another workstation. `... (held by unknown)` when unreadable, and when `fetch` or `forget` holds it. |
+| `waiting for remote lock (held by run <id>, <label>, <time>)` | The host's lock for the copy is held, for example by another workstation or another session on this one. `<label>` is the matched `remote:` rule or the command's name. When `fetch`, `forget` or an eviction holds it, the line is `(held by <fetch\|forget\|evict>, <time>)`. `(held by run <id>, <time>)` when the holder has no label, and `(held by unknown)` when the record is unreadable. The holder named can be a run that finished a moment ago (see the [FAQ](faq.md#waiting-for-a-lock)). |
 | `remote clock differs from local by <d>; make may misjudge mtimes` | Clock difference over 2 s. |
 | `remote state missing; locally deleted files may linger — run 'sendaway forget' to start clean` | The host has a project directory but no record of the previous push. |
 | `previous sync to this copy did not finish; build outputs may be stale — run 'sendaway forget' to start clean` | The host session that last pushed to this copy ended before it recorded the modification times it adjusted (for example the host process was killed). The copy may hold build outputs older than the sources. |
@@ -19,7 +19,8 @@ In the order they appear.
 | `cannot measure free space on <path>: <error>` | The host could not read the free space; the run continues without the `min_free` check. |
 | `freed <size> (removed <root>, last used <age> ago)` | The host removed an idle copy (another project's, or this project's own slot) to reach `min_free`. One line per removed copy. |
 | `largest sendaway copies on this filesystem:` followed by up to five lines `  <size>  <root>  (last used <age> ago[, in use][, this copy])` and `sendaway copies hold <size> of <size> used on <path>` | Printed before `remote disk low` when the host refuses for lack of space, so the lines show what fills the filesystem. Every sendaway copy on it is listed, largest first and by root for equal sizes. `in use` marks a copy whose lock is held, `this copy` the project's own copy. The last line adds up the outermost copies only and is left out when the used space cannot be read. |
-| `<host> <os>-<arch> · sync <s>s` | Start line, once the push has finished. `<os>-<arch>` is the host's, for example `linux-amd64`. In a slot the host reads `<host> slot <n>`. |
+| `<host> <os>-<arch> · sync <s>s · run <id>` | Start line, once the push has finished. `<os>-<arch>` is the host's, for example `linux-amd64`. In a slot the host reads `<host> slot <n>`. The run id is the one in the trailer and in the `RUN` column of `sendaway ps`. |
+| `commit <sha>` or `commit <sha> with overlays: <paths>` | Directly after the start line of a `sendaway run --commit` run. `<sha>` is the first 12 digits. At most five overlay files are named, then `, and <n> more`. |
 | `some files vanished during sync` | rsync reported files that disappeared during the transfer. |
 | `not sent (secret-like): <path>, ...` | Files withheld by the secret rules or `exclude:`. |
 | `tree is <x> MiB, over 256 MiB; largest: <path> (<x> MiB), ...` | The manifest is larger than 256 MiB; names the five largest files. |
@@ -30,7 +31,9 @@ In the order they appear.
 | `artifacts not collected: <path> (<reason>), ...` | After a failed run, artifacts refused (`symlink`, `elf`, `macho`, `pe`, `ar`, `limit`). `artifacts not collected: <error>` if the copy failed. |
 | `remote run modified <n> synced files (not copied back): <paths> … and <k> more — add this target to local: or list the files in pull:` | The command changed, replaced or deleted synced files that were not collected. At most five paths are named; `… and <k> more` appears only past five. |
 | `<host> exit <n> · <s>s · run <id> · log <path>` | Trailer. `killed by signal <n>` replaces `exit <n>` when the command died by a signal. `<path>` is the run's `output.log`. In a slot the host reads `<host> slot <n>`. |
+| `pulled files are in <dir>` | After a successful `--commit` run that collected `pull:` files, which are stored in `<dir>` instead of the project tree. |
 | `prune run records: <error>` | Deleting old [run records](how-it-works.md#9-run-records) failed after the run's own record was written. |
+| `prune exports: <error>` | Deleting old local exports of commit runs failed. The run's own result is not affected. |
 
 The trailer is the last line of a completed run. It is also printed after an interrupt, with `killed by signal <n>` for the signal that interrupted the shim.
 
@@ -40,12 +43,22 @@ The trailer is the last line of a completed run. It is also printed after an int
 |---|---|
 | `<host> unreachable (<reason>), running locally` | The network path to the host failed before it answered, and the command runs locally at lowered priority. `<reason>` is one of `Could not resolve hostname`, `Connection timed out`, `Operation timed out`, `No route to host`, `Connection refused`, `Network is unreachable`. |
 
+A `sendaway run --commit` run never falls back; see the failure lines below.
+
 ## Failure lines (exit 125)
 
 A failing run prints one of these as its last line and exits with 125. No trailer is printed. The `pull` lines come after the command has succeeded, so they end with `— the command exited 0 · run <id> · log <path>`.
 
 | Line | Cause |
 |---|---|
+| `usage error: <detail>` | Wrong arguments to `run` (for example `--commit needs a revision`, `--overlay needs --commit`, `unknown run option "<arg>"`) or to `ps`. The cases of `run` are in the [command reference](cli.md#run). |
+| `--commit <rev>: not a commit` | `<rev>` is not a commit, or is empty. |
+| `overlay "<path>" matches no file in the working tree or the commit` | An overlay that selects nothing. Other overlay failures read `overlay "<path>" is not a clean root-relative path`, `overlay "<path>": <git error>` and `overlay "<a>" needs "<b>", which is a file in the commit; overlay "<b>" as well`. |
+| `cwd <path> does not exist in commit <sha>` | A `--commit` run from a directory that holds tracked or unignored files but is not in the commit. |
+| `commit <sha> has paths that differ only in case ("<a>", "<b>"), and <dir> is case-insensitive` | A `--commit` run whose local export would lose a file on a case-insensitive file system. |
+| `export: <error>` | The local export of the commit could not be prepared, for example a missing LFS object. |
+| `<host> unreachable (<reason>); a --commit run does not fall back to a local run` | The host could not be reached before it answered. |
+| `sync failed: files vanished from the export` | A file of a `--commit` run's export disappeared during the sync. |
 | `<file>:<line>: <message>` | Invalid `.sendaway.yml` or user configuration, for example `slots must be a whole number from 0 to 8`. |
 | `SENDAWAY_SLOT=<n> is not enabled: slots is <N> in .sendaway.yml` | `SENDAWAY_SLOT` names a slot the project does not enable. |
 | `SENDAWAY_SLOT="<value>" is not a slot number` | `SENDAWAY_SLOT` is not a non-negative whole number. |
@@ -75,6 +88,8 @@ A failing run prints one of these as its last line and exits with 125. No traile
 | `cancelled` | The host stopped the session (a cancel, a closed connection, or 30 s without a ping). |
 | `record run: <error>` | The run's `meta.json` could not be written. |
 | ssh's own message | The connection failed before hello for a reason that is not a fallback case, for example `Permission denied (publickey).` or `Host key verification failed.`. ssh's stderr is shown as is. When it is empty, the line is `remote-exec exited <n> without a result`. |
+
+`sendaway ps` prints `[sendaway] <host>: <reason>` for each host it could not query, using the same wording as a run (`protocol mismatch: ...`, ssh's message), and exits with 125 after printing the other hosts. With no host in the user configuration it fails with `no host configured in <path>`.
 
 Commands other than a run print the same `[sendaway] <message>` form on failure, for example `[sendaway] fetch failed: <error>`, `[sendaway] no runs recorded` (`last` outside a project) and `[sendaway] unknown command "<name>" (see 'sendaway help')`.
 

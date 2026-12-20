@@ -12,10 +12,11 @@ The binary acts as `sendaway` only under that name. Under any other name (the sh
 | [`install-shims`](#install-shims) | Link PATH shims and print the PATH line |
 | [`doctor`](#doctor) | Check shims, rsync, the control directory and each host |
 | [`which`](#which) | Show where a command would run |
-| [`run`](#run) | Run a command on the host, ignoring the rules |
+| [`run`](#run) | Run a command on the host, ignoring the rules; with `--commit`, run a commit |
 | [`local`](#local) | Run a command locally, ignoring the rules |
 | [`fetch`](#fetch) | Copy paths from the host into a run of this copy |
 | [`runs`](#runs) | List recorded runs |
+| [`ps`](#ps) | Show the runs and load on each configured host |
 | [`last`](#last) | Summarize the latest run of this project, or a given run |
 | [`shell`](#shell) | Open a login shell in the project directory on the host |
 | [`forget`](#forget) | Remove the project's copy and state from the host |
@@ -24,7 +25,7 @@ The binary acts as `sendaway` only under that name. Under any other name (the sh
 
 Exit codes in general: 0 on success, 125 when sendaway fails. `run` ends with the command's own exit code or signal. A failure prints `[sendaway] <reason>` on stderr. A wrong number of arguments prints `[sendaway] usage error: <detail>`. Details are in [Output and exit codes](output-and-exit-codes.md).
 
-Commands that talk to the host (`run`, `fetch`, `shell`, `forget`) need a `.sendaway.yml` above the current directory and a host from the [user configuration](configuration.md#user-configuration). They fail with `.sendaway.yml not found above the current directory` or `no host configured (set host: or a matching route in <path>)`.
+Commands that talk to the host (`run`, `fetch`, `shell`, `forget`) need a `.sendaway.yml` above the current directory and a host from the [user configuration](configuration.md#user-configuration). They fail with `.sendaway.yml not found above the current directory` or `no host configured (set host: or a matching route in <path>)`. `ps` asks every host of the user configuration and needs no project.
 
 ## init
 
@@ -103,10 +104,40 @@ env dropped:   MYAPP_TOKEN (secret-like name)
 ## run
 
 ```
-sendaway run <command> [arguments...]
+sendaway run [--commit <rev> [--overlay <path>]...] [--] <command> [arguments...]
 ```
 
-Runs the command on the host regardless of the rules, with the full sequence in [How it works](how-it-works.md). Needs a project. The exit code is the command's, `125` for a sendaway failure, and sendaway dies by the signal when the command did. If the host is unreachable it falls back to a local run like a shim does.
+Runs the command on the host regardless of the rules, with the full sequence in [How it works](how-it-works.md). Needs a project. The exit code is the command's, `125` for a sendaway failure, and sendaway dies by the signal when the command did. If the host is unreachable it falls back to a local run like a shim does, except for a `--commit` run.
+
+Options are read only before the command, in any order. `--` ends them, and so does the first argument that does not start with `-`. An option's value is the next argument as it is, even when it starts with `-`. Any other argument starting with `-` before the command is a usage error, so a misspelled `--comit` is not sent as a command:
+
+| Line | Cause |
+|---|---|
+| `usage error: --commit needs a revision` | `--commit` is the last argument. |
+| `usage error: --commit given twice` | |
+| `usage error: --overlay needs a path` | `--overlay` is the last argument. |
+| `usage error: --overlay needs --commit` | `--overlay` without `--commit`. |
+| `usage error: overlay "<path>" is not a clean root-relative path` | An overlay that is empty, absolute, `.`, or not in its cleaned form (`./a`, `a/`, `a/../b`). |
+| `usage error: unknown run option "<arg>"` | Any other argument starting with `-` before the command. `--commit=<rev>` and `--overlay=<path>` add `(write --commit <rev> / --overlay <path> as two arguments)`. |
+| `usage error: run needs a command` | No command, or only `--`. |
+
+### Running a commit
+
+`--commit <rev>` runs the commit `<rev>` instead of the working tree. `<rev>` is anything git resolves to a commit (a branch, a tag, `HEAD~1`, a short sha). It is resolved to the full sha before the run waits for any lock, so a branch that moves in the meantime does not change what runs. A value that is not a commit fails with `--commit <rev>: not a commit`.
+
+The files the host receives are the commit's tree, minus the secret set and `exclude:` paths, plus the overlays. Uncommitted changes, new untracked files and files deleted locally in the working tree are not sent. Each `--overlay <path>` takes the working-tree state of a root-relative file or directory: changed and new files are sent, and files deleted locally are removed from what is sent. A directory covers everything below it. An overlay that names no file in the working tree or in the commit fails with `overlay "<path>" matches no file in the working tree or the commit`, and a secret-like file inside an overlay is withheld as in any run.
+
+The host's copy is a real repository: `git rev-parse HEAD` there prints the full sha and `git ls-files` lists the commit's paths. The copy is the same one a normal run of that project and slot uses, so build outputs carry over between the two kinds of run. A file that is the same in the working tree and the commit is not sent again and keeps its modification time, and a path that disappears and returns when you switch kinds is treated as replaced (see [How it works](how-it-works.md#4-session)).
+
+Three more differences from a normal run:
+
+- The start line is followed by `commit <12-digit sha>`, or `commit <12-digit sha> with overlays: <files>` when overlays were given. At most five files are named, then `, and <n> more`.
+- A host that cannot be reached ends the run with `<host> unreachable (<reason>); a --commit run does not fall back to a local run` and exit 125, because a local run would test the working tree instead. Files vanishing from the export during the sync fail the run with `sync failed: files vanished from the export`.
+- Files collected by `pull:` after a successful run are stored in the run record's `fetched/` directory, not in the project tree, and the run prints `pulled files are in <dir>`. They are deleted with the record.
+
+The `.sendaway.yml` of the working tree applies, not the one in the commit: rules, `env:`, `prepare:`, `pull:`, `artifacts:`, `exclude:`, `slots` and the host. A working directory that holds tracked or unignored files in the working tree but does not exist in the commit fails with `cwd <path> does not exist in commit <12-digit sha>`. A commit with paths that differ only in case fails when the workstation's state directory is on a case-insensitive file system. A submodule in the commit fails as in any run.
+
+sendaway keeps the prepared tree for each copy under `${XDG_STATE_HOME:-~/.local/state}/sendaway/exports/`, so later commit runs rewrite only the paths that differ. It never writes the repository's `.git/index`. Exports unused for 14 days are removed after a run, and [`forget`](#forget) removes the export of its copy.
 
 ## local
 
@@ -147,7 +178,45 @@ Lists recorded runs, newest first, one per line:
 r-20250101-120000-ab12  build01  exit 1  42.3s  make test
 ```
 
-The fields are the run id, host, result (`exit N`, `signal N`, or `failed` when sendaway failed), the duration and the command line. A run whose project tree now differs from what it saw is followed by `  (tree changed since this run)`. With no records it prints `no runs recorded` and exits 0.
+The fields are the run id, host, result (`exit N`, `signal N`, or `failed` when sendaway failed), the duration and the command line. A commit run ends with `  (commit <12-digit sha>)`. A run whose project tree now differs from what it saw is followed by `  (tree changed since this run)`; a commit run never is. With no records it prints `no runs recorded` and exits 0.
+
+## ps
+
+```
+sendaway ps [--all]
+```
+
+Asks every host of the [user configuration](configuration.md#user-configuration) what it is running, so it works outside a project too. The hosts are queried in parallel and printed in configuration order, separated by a blank line:
+
+```
+build01: 32 CPUs, load 18.20
+RUN                     ELAPSED  COMMAND     COPY                                   STATUS
+r-20261220-101500-ab12  12m4s    make test*  /Users/alice/Projects/formulon.slot-2  stage 4/12: ctest
+```
+
+The first line is the same CPU line `doctor` prints (`load unknown` when the host cannot report it). Each running command gets a row:
+
+| Column | Content |
+|---|---|
+| `RUN` | The run id, as printed in the run's start line. It can appear here before the start line does. `-` for `fetch`, `forget` and eviction. |
+| `ELAPSED` | The time since the run asked the host for its copy's lock, so a wait for that lock is included. |
+| `COMMAND` | A label: the text of the `remote:` rule that matched, as written in `.sendaway.yml` (`make test*`), or the base name of the command's first word when no rule matched. `fetch`, `forget` or `evict` for those operations. The arguments and the environment are never recorded. |
+| `COPY` | The copy's root on the host. |
+| `STATUS` | The first line of the run's status file, or `-`. See below. |
+
+`--all` adds `idle copies:` with the `LAST USED` age and the `COPY` of each copy that is not running anything, marking a copy whose directory is gone with `(missing)`. A copy whose state directory was removed is not listed. With nothing running the table is replaced by `no runs`.
+
+All times are measured with the host's clock, so a difference between the workstation's and the host's clocks does not show. A host that cannot be reached, or that runs another protocol, is reported as `[sendaway] <host>: <reason>` on stderr; the other hosts are still printed and the exit code is 125. Without a configured host it fails with `no host configured in <path>`. Any other argument is `usage error: ps takes only --all`. The table is for reading, and its layout is not a stable format.
+
+### Status line
+
+The host gives each run a status file and puts its path in `SENDAWAY_STATUS`, for the prepare commands and the command alike. A script that writes one line to it shows that line in `STATUS` while the run is going:
+
+```sh
+if [ -n "${SENDAWAY_STATUS:-}" ]; then printf '%s\n' "stage 3/12: unit tests" > "$SENDAWAY_STATUS" 2>/dev/null || :; fi
+```
+
+The guard keeps the script working in a local run, where the variable is not set, and a failed write never fails the build. The last write wins, and a read that lands during a write can show an empty status. `ps` reads the first line of the first 4 KiB of the file, shows at most 80 characters and replaces control characters with spaces. The file is emptied when the run starts, before the command starts and when the run ends. A status from an earlier run is never shown.
 
 ## last
 
@@ -172,7 +241,7 @@ log:      /Users/you/.local/state/sendaway/runs/r-20250101-120000-ab12/output.lo
 
 Inside a project (a `.sendaway.yml` above the current directory; the file is not validated) it summarizes the newest run of that project in any slot. Elsewhere it summarizes the newest run on this machine. `--run <id>` summarizes that run instead: inside a project it must belong to the project, in any slot and of any age, and elsewhere any recorded run is accepted. `--run` must be the first argument; any other argument fails with `usage error: this command takes no arguments`.
 
-`error:` appears for a run that failed inside sendaway, `modified:` when the host changed synced files, and the final line when the tree changed since the run. Exit 0, or 125 when there is no such run. The lines are `no runs recorded for this project` inside a project, `no runs recorded` elsewhere, and the `--run` lines in [Run selection](output-and-exit-codes.md#run-selection).
+A commit run adds `commit:   <full sha>` after `command:`, and `overlays: <the --overlay values>` when there were any. `error:` appears for a run that failed inside sendaway, `modified:` when the host changed synced files, and the final line when the tree changed since the run. Exit 0, or 125 when there is no such run. The lines are `no runs recorded for this project` inside a project, `no runs recorded` elsewhere, and the `--run` lines in [Run selection](output-and-exit-codes.md#run-selection).
 
 ## shell
 
@@ -188,7 +257,7 @@ Replaces the process with an interactive ssh session to the project's host, in t
 sendaway forget
 ```
 
-Removes the project's directory on the host and sendaway's remote state for it (the saved manifest and prepare hashes), after taking the host's lock for it. Only the copy selected by `SENDAWAY_SLOT` is removed; the other copies stay. On success it prints `[sendaway] <host>: removed <copy root> and its state`. The next run sends the whole tree again and re-runs every `prepare:` rule. Local run records are not touched. Exit 0, or 125 on failure.
+Removes the project's directory on the host and sendaway's remote state for it (the saved manifest and prepare hashes), after taking the host's lock for it, and then the copy's local export of a commit run (see [`run`](#run)), unless a run on this workstation is using it. In that case it prints `local export in use; left in place: <path>` and still exits 0. Only the copy selected by `SENDAWAY_SLOT` is removed; the other copies stay. On success it prints `[sendaway] <host>: removed <copy root> and its state`. The next run sends the whole tree again and re-runs every `prepare:` rule. Local run records are not touched. Exit 0, or 125 on failure.
 
 ## version
 

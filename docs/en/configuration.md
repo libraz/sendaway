@@ -24,6 +24,8 @@ exclude: [fixtures/private]
 
 A shim searches upward from the current directory (symlinks resolved) for `.sendaway.yml`. The search stops at the parent of `$HOME`, which is not searched, so a file in `$HOME` itself is found and one above it is not. With no file found, the command runs locally.
 
+`sendaway run --commit <rev>` also reads the `.sendaway.yml` of the working tree, not the copy in the commit, so the rules, `env:`, `prepare:`, `pull:`, `artifacts:`, `exclude:` and `slots` apply as they do to any run.
+
 ### `remote` and `local`: rule syntax
 
 Each entry is a list of words: a program name followed by optional argument patterns.
@@ -58,7 +60,7 @@ The environment of the remote command is rebuilt from a fixed allowlist (see [Se
 env: [TEST_FILTER, MYAPP_*]
 ```
 
-An entry is an exact variable name, or a name with a trailing `*` that matches every variable starting with the prefix. A name containing `=`, whitespace or a `*` other than the last character is rejected with `invalid variable name "<name>"`. Secret-looking names and values that only make sense on the Mac are dropped even when listed; `sendaway which` reports them.
+An entry is an exact variable name, or a name with a trailing `*` that matches every variable starting with the prefix. A name containing `=`, whitespace or a `*` other than the last character is rejected with `invalid variable name "<name>"`. Secret-looking names and values that only make sense on the Mac are dropped even when listed; `sendaway which` reports them. So are names starting with `SENDAWAY_`, which are sendaway's own (`sendaway's own variable` in the `which` list): the host sets `SENDAWAY_PASSTHROUGH` and `SENDAWAY_STATUS` itself.
 
 ### `prepare`
 
@@ -86,6 +88,7 @@ Validation errors: `prepare rule needs a non-empty when`, `prepare rule needs a 
 - Paths missing on the host, symlinks, native binaries (ELF, Mach-O, PE, `ar` archives) and archives (zip, gzip, xz, zstd, bzip2, tar) are refused. If anything is refused, nothing is copied and the run fails with exit 125 and `pull refused: <path> (<reason>), ... — the command exited 0 · run <id> · log <path>`.
 - A destination whose path contains a symlink locally is refused with `pull destination <path> is a symlink; refusing to write through it`.
 - Copied files overwrite local files. Files that a pull brings back are not counted in the modified-file warning.
+- A `sendaway run --commit` run stores the pulled files in the run record's `fetched/` directory instead, because they come from a different state than the working tree.
 
 Use `pull` for generated sources and text or WASM outputs that the local toolchain needs.
 
@@ -121,7 +124,7 @@ slots: 2
 - `slots: N`, with N from 0 to 8, enables slots 1 to N beside the project's main copy. A slot is a second copy of the project on the host, at `<root>.slot-<n>`, with its own lock, tree and build outputs.
 - An invocation picks a slot with the `SENDAWAY_SLOT` environment variable: `SENDAWAY_SLOT=1 make test`. Unset, empty or `0` is the main copy. The variable is read only by commands that use a host copy: shims that run remotely, `run`, `fetch`, `shell` and `forget`, so `SENDAWAY_SLOT=1 sendaway fetch <path>` reads the slot's copy and files it under the project's newest run in that slot. `doctor` checks the selected copy's disk. Commands that stay local, and `which`, ignore it.
 - A slot the project does not enable fails those commands with `SENDAWAY_SLOT=<n> is not enabled: slots is <N> in .sendaway.yml` and exit 125. A value that is not a number fails with `SENDAWAY_SLOT="<value>" is not a slot number`.
-- Runs in the same slot still wait for each other. The start and closing lines name the slot: `build01 slot 1 linux-amd64 · sync 0.42s`.
+- Runs in the same slot still wait for each other. The start and closing lines name the slot: `build01 slot 1 linux-amd64 · sync 0.42s · run r-20250101-120000-ab12`.
 - The first run in a slot sends the whole tree and builds from scratch; later runs there are incremental. Ignored directories such as `build/` do not exist in a new slot yet, so a command that writes into one must create it first. Each slot uses as much disk as the main copy, and idle slots are evicted like any other copy when `min_free` is short.
 
 The same path rules apply to `pull`, `artifacts` and `when`.
@@ -170,6 +173,7 @@ The host measures the filesystem that holds the project root. When less than `mi
 |---|---|
 | `${XDG_STATE_HOME:-~/.local/state}/sendaway/runs/` | Run records |
 | `${XDG_STATE_HOME:-~/.local/state}/sendaway/locks/` | Local locks, one per copy of a project |
+| `${XDG_STATE_HOME:-~/.local/state}/sendaway/exports/` | The prepared tree of the last `sendaway run --commit` in each copy, one directory per copy (mode 0700), about the size of the project. Removed by `sendaway forget`, and after 14 days without use |
 | `${XDG_STATE_HOME:-~/.local/state}/sendaway/cm/` | ssh control sockets |
 | `${XDG_DATA_HOME:-~/.local/share}/sendaway/bin/` | Shims |
-| `${XDG_STATE_HOME:-~/.local/state}/sendaway/repos/` on the host | Remote state, one directory per copy of a project, including a `root` file naming the project and recording when it was last used |
+| `${XDG_STATE_HOME:-~/.local/state}/sendaway/repos/` on the host | Remote state, one directory per copy of a project, including a `root` file naming the project and recording when it was last used, and a `status/` directory for the run's status file (see [`ps`](cli.md#status-line)). The full list of what sendaway leaves on the host is in [Build host](build-host.md#what-sendaway-leaves-on-the-host) |

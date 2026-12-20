@@ -103,10 +103,10 @@ make test
 Between the command's own output, sendaway adds lines that start with `[sendaway]`, all on stderr. The first appears once the sync is done:
 
 ```
-[sendaway] build01 linux-amd64 · sync 0.42s
+[sendaway] build01 linux-amd64 · sync 0.42s · run r-20250101-120000-ab12
 ```
 
-It names the host, the host's OS and architecture, and the sync time. The last line is the trailer:
+It names the host, the host's OS and architecture, the sync time and the run id, which `sendaway ps` shows while the command is running. The last line is the trailer:
 
 ```
 [sendaway] build01 exit 0 · 42.3s · run r-20250101-120000-ab12 · log /Users/you/.local/state/sendaway/runs/r-20250101-120000-ab12/output.log

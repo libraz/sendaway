@@ -2,7 +2,7 @@
 
 The build host is a Linux machine reached over ssh. It runs `sendaway remote-exec` on demand and starts the project's commands. It needs no daemon.
 
-![The project sits at the same absolute path on the host (a slot copy at `<root>.slot-<n>`), and the command runs under the login shell with an environment rebuilt from the host's HOME, USER, LOGNAME, SHELL and PATH, the filtered forwarded variables and SENDAWAY_PASSTHROUGH=1, with forwarded values applied over the profile.](../images/host-launch.svg)
+![The project sits at the same absolute path on the host (a slot copy at `<root>.slot-<n>`), and the command runs under the login shell with an environment rebuilt from the host's HOME, USER, LOGNAME, SHELL and PATH, the filtered forwarded variables, SENDAWAY_PASSTHROUGH=1 and the path of the run's status file in SENDAWAY_STATUS, with forwarded values applied over the profile.](../images/host-launch.svg)
 
 ## Requirements
 
@@ -51,3 +51,19 @@ A failed connection stops the checks for that host and prints the ssh error. A `
 The shim probe covers every shim in the shim directory, not only the commands a project uses. A shim for a tool that is not installed on the host reports `<host>: <name>: not found; a run that sends <name> here fails` as a warning, which does not fail doctor: a host serves only the projects routed to it. Install the tool if a project sends that command to this host.
 
 doctor does not check rsync on the host, the parent path, sshd settings or sudo rights. Those are covered by the checklist above.
+
+## What sendaway leaves on the host
+
+| Path | Created by | Removed by |
+|---|---|---|
+| `/usr/local/bin/sendaway` | the operator | the operator |
+| Missing ancestors of the project root (`mkdir -p`) | the sync | never |
+| `<root>` and `<root>.slot-<n>`, including `.git` (synced from the workstation, with a minimal `.git/config` written on the host; in a `--commit` run `.git/HEAD` and `.git/index` come from the export) and directories the command's working directory needs | the sync, remote-exec | `sendaway forget`, eviction under `min_free` |
+| `${XDG_STATE_HOME:-~/.local/state}/sendaway/repos/` | remote-exec | never |
+| `repos/<hash>/` with `root`, `manifest`, `prepare.json`, `mtimes.json`, `lock`, and `status/` | remote-exec | `sendaway forget`, eviction |
+| Files in `repos/<hash>/status/` | the command, through `SENDAWAY_STATUS` | remote-exec, at the start and end of each run |
+| Temporary files (`.<name>.tmp-*` in `repos/<hash>/`, rsync's temporary files in the copy) left by a killed process | remote-exec, rsync | `sendaway forget`, eviction (those under `.git` also by the next sync) |
+
+`<hash>` identifies one copy, and `root` inside it names the copy's path. Anything else on the host, for example `~/.config/ccache/ccache.conf` or `~/.cache/go-build`, was made by a build tool that sendaway started or by the operator. sendaway neither creates nor removes it.
+
+`sendaway ps --all` lists the copies that exist on the host with the time each was last used (see [Command reference](cli.md#ps)).

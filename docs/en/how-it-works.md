@@ -12,7 +12,7 @@ The shim finds `.sendaway.yml`, matches the command line against the rules (see 
 - A `local:` match, or no match: the real binary is started with `SENDAWAY_PASSTHROUGH=1` added to its environment. Commands that process starts therefore stay local too.
 - A `remote:` match: the remote run below.
 
-The real binary is found by searching PATH while skipping the shim directory. `sendaway run <command>` forces the remote path and `sendaway local <command>` the local one, both ignoring the rules.
+The real binary is found by searching PATH while skipping the shim directory. `sendaway run <command>` forces the remote path and `sendaway local <command>` the local one, both ignoring the rules. `sendaway run --commit <rev> <command>` forces the remote path for a commit instead of the working tree (see [Command reference](cli.md#running-a-commit)).
 
 ## 2. Preconditions
 
@@ -30,6 +30,8 @@ The shim builds three sets with git, so negation patterns, `.git/info/exclude` a
 - **Ignored set**: untracked paths git ignores. They are never sent, and the host's copies of them are left alone, so build directories survive between runs.
 - **Secret set**: manifest files withheld by the secret rules or by `exclude:` (see [Security](security.md#secret-files)). They are removed from the manifest and listed in `not sent (secret-like)`.
 
+A commit run (`sendaway run --commit <rev>`) builds the sets from a different source. A persistent export of the commit's tree, kept per copy in sendaway's local state directory, is updated to that commit's content, and each `--overlay` path is copied over it from the working tree (a path deleted in the working tree is removed). The manifest is the export's file list, and the secret set is judged on the same rules. Uncommitted changes outside the overlays never enter the export, and sendaway never writes the repository's own `.git/index` to make it.
+
 The manifest fails the run on a git submodule, a nested repository, or a file name that is not stored in NFC on disk. Symlinks that point outside the repository are sent but dangle on the host, and a warning names them. A manifest larger than 256 MiB produces a warning naming the five largest files.
 
 ## 4. Session
@@ -39,14 +41,14 @@ The manifest fails the run on a git submodule, a nested repository, or a file na
 The run uses one ssh connection, started as `sendaway remote-exec` on the host and kept in the background for ten minutes by ssh's control master so later runs reconnect quickly. The control socket is named after the alias and the configuration `ssh -G` resolves for it, so editing the `Host` entry makes the next run open a new connection; the old one exits once idle. The session proceeds in this order:
 
 1. **hello.** The host sends its protocol, version, OS and architecture. If the protocol differs, the run stops with the message `protocol mismatch: local sendaway <version> speaks protocol <n>, remote sendaway <version> speaks protocol <n>; install the same version on both sides`.
-2. **request.** The shim sends one JSON line: the run id, root, working directory, command, forwarded environment, manifest, prepare rules, `pull:` and `artifacts:` paths, whether output is merged, the send time, and the `min_free` floor.
-3. **Remote lock.** The host takes a lock for the copy's root. While it is held by another session the host reports `waiting for remote lock (held by run <id>, <time>)`. The host also compares clocks here: a difference over 2 s is noted, over 60 s ends the run with `remote clock differs from local by <d> (limit <d>); sync the clocks`.
+2. **request.** The shim sends one JSON line: the run id, a label, root, working directory, command, forwarded environment, manifest, prepare rules, `pull:` and `artifacts:` paths, whether output is merged, the send time, and the `min_free` floor. The label is the text of the `remote:` rule that matched or, failing that, the base name of the command's first word; the arguments are not part of it.
+3. **Remote lock.** The host takes a lock for the copy's root. The lock's holder record holds the run id, the label, the start time and the pid. While it is held by another session the host reports `waiting for remote lock (held by run <id>, <label>, <time>)`, and `sendaway ps` shows the same record. The host also compares clocks here: a difference over 2 s is noted, over 60 s ends the run with `remote clock differs from local by <d> (limit <d>); sync the clocks`.
 4. **Deletions.** The host deletes files from its copy that the previous run sent and this one does not, then removes parent directories that became empty. A path whose type changed (a file where a directory is needed, a directory where a file or symlink is needed) is cleared so the push can replace it. A directory that exists only on the host is never removed. Without remote state, the host notes `remote state missing; locally deleted files may linger — run 'sendaway forget' to start clean`.
 5. **ready.** The host reports it is ready for the push. Before that it restores modification times, see Push.
-6. **Push.** Two rsyncs run in parallel: one for the working tree, one for `.git`. The tree rsync is anchored at the root and excludes the ignored set, the secret set and `exclude:` entries. The `.git` rsync deletes stale files there but leaves `config`, `FETCH_HEAD`, `hooks/`, `logs/`, `*.lock` and `objects/tmp_*` alone. An rsync exit of 24 (files vanished) is tolerated and reported as `some files vanished during sync`.
+6. **Push.** Two rsyncs run in parallel: one for the working tree, one for `.git`. The tree rsync is anchored at the root and excludes the ignored set, the secret set and `exclude:` entries. The `.git` rsync deletes stale files there but leaves `config`, `FETCH_HEAD`, `hooks/`, `logs/`, `*.lock` and `objects/tmp_*` alone. In a commit run it also leaves `HEAD` and `index` alone, and a third rsync sends the export's `HEAD` (the commit's sha) and `index` in their place, so the host's copy is a repository at that commit. An rsync exit of 24 (files vanished) is tolerated and reported as `some files vanished during sync`.
 
-   The sources a push replaces would otherwise keep the older local modification time and could look older than the build outputs from an earlier run, so make would not rebuild them. After the push the host raises the modification time of each regular file whose content it replaced to the time the push ended, when the local time is older, and records the change in the copy's state (`mtimes.json`). The adjustment also runs when the push fails or is cancelled before `pushed`. Before the next push the host puts the recorded files that are still as it left them back to their local modification time, so rsync's size and time check skips them, and raises them again afterwards. A file the host's command rewrote, or that changed locally, is dropped from the record. Files that did not exist on the host before the push keep their local time. If the host session ends before the adjustment is stored, the next run notes `previous sync to this copy did not finish; build outputs may be stale — run 'sendaway forget' to start clean`. A failure in this step prints `cannot adjust mtimes: <error>` and the run continues.
-7. **pushed.** The shim tells the host the push is complete and prints the start line and any warnings. The host saves the manifest as its record of what was sent, and writes a minimal `.git/config` with no remotes.
+   The sources a push replaces would otherwise keep the older local modification time and could look older than the build outputs from an earlier run, so make would not rebuild them. After the push the host raises the modification time of each regular file whose content it replaced to the time the push ended, when the local time is older, and records the change in the copy's state (`mtimes.json`). A regular file that is new on the host is treated the same way whenever the host holds a record of an earlier push to the copy. A path that left the copy and returned, for example when runs alternate between the working tree and a commit, is therefore newer than the stale outputs built from it. The adjustment also runs when the push fails or is cancelled before `pushed`. Before the next push the host puts the recorded files that are still as it left them back to their local modification time, so rsync's size and time check skips them, and raises them again afterwards. A file the host's command rewrote, or that changed locally, is dropped from the record. On the first push to a copy, when there is no such record, files keep the modification time they arrived with. If the host session ends before the adjustment is stored, the next run notes `previous sync to this copy did not finish; build outputs may be stale — run 'sendaway forget' to start clean`. A failure in this step prints `cannot adjust mtimes: <error>` and the run continues.
+7. **pushed.** The shim tells the host the push is complete and prints the start line and any warnings. The start line carries the run id, so a session can match its run to a row of `sendaway ps` while the command is still running. The host saves the manifest as its record of what was sent, and writes a minimal `.git/config` with no remotes.
 8. **Prepare.** Rules whose inputs changed run (see [Configuration](configuration.md#prepare)).
 9. **Command.** The host starts the command and relays its output.
 
@@ -64,7 +66,7 @@ $SHELL -lc 'exec env -- "$@"' sendaway NAME=value ... command args...
 
 The login shell reads the host profile, which sets PATH for the toolchain. The `env` call then applies the forwarded variables on top of whatever the profile set, so a forwarded `MAKEFLAGS` or `GOFLAGS` wins.
 
-The environment the shell starts with is built from scratch: `HOME`, `USER`, `LOGNAME`, `SHELL` and `PATH` as they are in the ssh session on the host, the forwarded variables, and `SENDAWAY_PASSTHROUGH=1`. Nothing else crosses over, including locale variables that ssh might have forwarded. See [Security](security.md#environment-variables) for the allowlist.
+The environment the shell starts with is built from scratch: `HOME`, `USER`, `LOGNAME`, `SHELL` and `PATH` as they are in the ssh session on the host, the forwarded variables, `SENDAWAY_PASSTHROUGH=1`, and `SENDAWAY_STATUS`, the path of the run's status file (see [Command reference](cli.md#status-line)). Nothing else crosses over, including locale variables that ssh might have forwarded. See [Security](security.md#environment-variables) for the allowlist.
 
 ## 6. Output
 
@@ -110,15 +112,15 @@ Each run has a directory `${XDG_STATE_HOME:-~/.local/state}/sendaway/runs/<id>/`
 | File | Content |
 |---|---|
 | `output.log` | Everything shown during the run |
-| `meta.json` | Written when the run ends: command, working directory, root, host, slot (when not 0), times, exit code, signal, modified files, tree fingerprint, error text |
+| `meta.json` | Written when the run ends: command, working directory, root, host, slot (when not 0), commit and overlays (for a commit run), times, exit code, signal, modified files, tree fingerprint, error text |
 | `artifacts/` | Files collected after a failure |
-| `fetched/` | Files brought back by `sendaway fetch` |
+| `fetched/` | Files brought back by `sendaway fetch`, and the `pull:` files of a commit run |
 
 `meta.json` never contains environment variables. Run ids look like `r-20250101-120000-ab12` and encode the UTC start time.
 
-After each recorded run, runs beyond the newest 100 and runs older than 14 days are deleted. Only runs with a `meta.json` count toward the 100. A directory without one (a run still in progress, or one whose shim died) is deleted only once its id is older than 14 days. A failure while deleting prints `prune run records: <error>`; the run's own record is already written. `sendaway runs` lists the records, and `sendaway last` summarizes the newest run of the project (or of the machine outside a project). Both mark a run with `(tree changed since this run)` when the project's current file sizes and times differ from what the run saw.
+After each recorded run, runs beyond the newest 100 and runs older than 14 days are deleted. Only runs with a `meta.json` count toward the 100. A directory without one (a run still in progress, or one whose shim died) is deleted only once its id is older than 14 days. A failure while deleting prints `prune run records: <error>`; the run's own record is already written. `sendaway runs` lists the records, and `sendaway last` summarizes the newest run of the project (or of the machine outside a project). Both mark a run with `(tree changed since this run)` when the project's current file sizes and times differ from what the run saw. A commit run is not marked, because it did not run the working tree.
 
-A run that fell back to local execution leaves no record.
+A run that fell back to local execution leaves no record. A commit run never falls back.
 
 ## 10. Fallback
 
@@ -127,3 +129,9 @@ Before the host answers with hello, a failure of the network path makes the comm
 The reason is the matched ssh message: `Could not resolve hostname`, `Connection timed out`, `Operation timed out`, `No route to host`, `Connection refused` or `Network is unreachable`.
 
 The fallback never applies to `Permission denied`, `Host key verification failed` or `REMOTE HOST IDENTIFICATION HAS CHANGED`, even when the same ssh output also contains an unreachable message. These end the run with exit 125 and ssh's own message. Failures after hello do not fall back either, because the host may already hold part of the work: a connection that drops before the push finishes reports `connection lost during sync — nothing ran`, and one that drops later reports `connection lost during run — result unknown`. Both exit with 125.
+
+A `--commit` run is the exception to the fallback: it would test the working tree instead of the commit, so an unreachable host ends it with `<host> unreachable (<reason>); a --commit run does not fall back to a local run` and exit 125.
+
+## 11. Seeing what a host is running
+
+`sendaway ps` opens a session of its own that asks the host about its copies and ends without running anything. The host lists every copy in its state directory, and for each tells whether its lock is held, using a shared, read-only probe that does not disturb the holder. For a held copy it reads the holder record (run id, label, start time) and the first line of `status/<run id>` in the state directory. Because the status path is per run, a line written by an earlier run, even by a process that outlived it, is not shown for the current one. Output and clocks are described in [Command reference](cli.md#ps).

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-labelledby="sa-hl-t sa-hl-d">
   <title id="sa-hl-t">How the command is launched on the build host</title>
-  <desc id="sa-hl-d">Two panels, the Mac on the left and the build host on the right. The project at /Users/alice/Projects/app on the Mac sits at the same absolute path on the host, where the parent /Users/alice is owned by the build user. The environment the host's shell starts with is built from scratch out of three parts: the forwarded variables, which are the allowlist plus the env: names set locally, after secret-like names and Mac-specific values such as /opt/homebrew paths are dropped on the Mac; HOME, USER, LOGNAME, SHELL and PATH from the host's own ssh session; and SENDAWAY_PASSTHROUGH=1. Nothing else crosses over, not even LANG or LC_*. The command is launched as $SHELL -lc 'exec env -- "$@"' sendaway NAME=value … cmd args, and rc and profile files must print nothing on stdout. Three steps follow: the login profile runs first and puts the toolchain on PATH, env then applies the forwarded values over what the profile set, and the command runs in its own process group with stdin on /dev/null and no terminal.</desc>
+  <desc id="sa-hl-d">Two panels, the Mac on the left and the build host on the right. The project at /Users/alice/Projects/app on the Mac sits at the same absolute path on the host, where the parent /Users/alice is owned by the build user. The environment the host's shell starts with is built from scratch out of three parts: the forwarded variables, which are the allowlist plus the env: names set locally, after secret-like names and Mac-specific values such as /opt/homebrew paths are dropped on the Mac; HOME, USER, LOGNAME, SHELL and PATH from the host's own ssh session; and the two variables sendaway always adds: SENDAWAY_PASSTHROUGH=1 and SENDAWAY_STATUS, the path of the run's status file. Nothing else crosses over, not even LANG or LC_*. The command is launched as $SHELL -lc 'exec env -- "$@"' sendaway NAME=value … cmd args, and rc and profile files must print nothing on stdout. Three steps follow: the login profile runs first and puts the toolchain on PATH, env then applies the forwarded values over what the profile set, and the command runs in its own process group with stdin on /dev/null and no terminal.</desc>
 
   <style>
     .bg    { fill:#f7f5f1 }
@@ -99,6 +99,7 @@
   <rect class="chip" x="728" y="156" width="184" height="60" rx="5"/>
   <text class="h" x="740" y="174">always added</text>
   <text class="code" x="740" y="190">SENDAWAY_PASSTHROUGH=1</text>
+  <text class="code" x="740" y="204">SENDAWAY_STATUS=&lt;path&gt;</text>
 
   <rect class="card" x="332" y="242" width="588" height="46" rx="7"/>
   <text class="mono" x="346" y="261">$SHELL -lc 'exec env -- "$@"' sendaway NAME=value … cmd args</text>

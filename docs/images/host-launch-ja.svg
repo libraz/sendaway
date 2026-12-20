@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-labelledby="sa-hlja-t sa-hlja-d">
   <title id="sa-hlja-t">ビルドホストでのコマンドの起動</title>
-  <desc id="sa-hlja-d">左に Mac、右にビルドホストの 2 つの領域があります。Mac の /Users/alice/Projects/app にあるプロジェクトは、ホストでも同じ絶対パスに置かれ、親の /Users/alice はビルド用ユーザーが所有しています。ホストのシェルが起動時に持つ環境変数はゼロから組み立てられ、3 つの部分からなります。1 つ目は転送する変数で、許可リストと、env: に挙げた名前のうちローカルで設定されているものから、秘密らしい名前と /opt/homebrew のような Mac 固有の値を Mac 側で除いたものです。2 つ目はホストの ssh セッションにある HOME、USER、LOGNAME、SHELL、PATH、3 つ目は SENDAWAY_PASSTHROUGH=1 です。これ以外は LANG や LC_* も含めて渡りません。コマンドは $SHELL -lc &apos;exec env -- &quot;$@&quot;&apos; sendaway NAME=value … cmd args の形で起動され、rc とプロファイルのファイルは標準出力に何も出してはいけません。その後の 3 段階は次のとおりです。まずログインプロファイルが読まれてツールチェーンを PATH に通し、次に env が転送した値をプロファイルの設定の上に適用し、最後にコマンドが専用のプロセスグループで、stdin を /dev/null とし端末なしで実行されます。</desc>
+  <desc id="sa-hlja-d">左に Mac、右にビルドホストの 2 つの領域があります。Mac の /Users/alice/Projects/app にあるプロジェクトは、ホストでも同じ絶対パスに置かれ、親の /Users/alice はビルド用ユーザーが所有しています。ホストのシェルが起動時に持つ環境変数はゼロから組み立てられ、3 つの部分からなります。1 つ目は転送する変数で、許可リストと、env: に挙げた名前のうちローカルで設定されているものから、秘密らしい名前と /opt/homebrew のような Mac 固有の値を Mac 側で除いたものです。2 つ目はホストの ssh セッションにある HOME、USER、LOGNAME、SHELL、PATH、3 つ目は常に追加される SENDAWAY_PASSTHROUGH=1 と、その実行のステータスファイルのパスを表す SENDAWAY_STATUS です。これ以外は LANG や LC_* も含めて渡りません。コマンドは $SHELL -lc &apos;exec env -- &quot;$@&quot;&apos; sendaway NAME=value … cmd args の形で起動され、rc とプロファイルのファイルは標準出力に何も出してはいけません。その後の 3 段階は次のとおりです。まずログインプロファイルが読まれてツールチェーンを PATH に通し、次に env が転送した値をプロファイルの設定の上に適用し、最後にコマンドが専用のプロセスグループで、stdin を /dev/null とし端末なしで実行されます。</desc>
 
   <style>
     .bg    { fill:#f7f5f1 }
@@ -99,6 +99,7 @@
   <rect class="chip" x="728" y="156" width="184" height="60" rx="5"/>
   <text class="h" x="740" y="174">常に追加</text>
   <text class="code" x="740" y="190">SENDAWAY_PASSTHROUGH=1</text>
+  <text class="code" x="740" y="204">SENDAWAY_STATUS=&lt;path&gt;</text>
 
   <rect class="card" x="332" y="242" width="588" height="46" rx="7"/>
   <text class="mono" x="346" y="261">$SHELL -lc 'exec env -- "$@"' sendaway NAME=value … cmd args</text>
