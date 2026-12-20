@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,7 +24,10 @@ import (
 	"time"
 
 	"github.com/libraz/sendaway/internal/config"
+	"github.com/libraz/sendaway/internal/export"
+	"github.com/libraz/sendaway/internal/lock"
 	"github.com/libraz/sendaway/internal/manifest"
+	"github.com/libraz/sendaway/internal/proto"
 	"github.com/libraz/sendaway/internal/remote"
 	"github.com/libraz/sendaway/internal/runlog"
 	"github.com/libraz/sendaway/internal/sshx"
@@ -63,10 +68,12 @@ func (c *conn) cut() {
 type pipeTransport struct {
 	server *remote.Server
 
-	mu       sync.Mutex
-	cur      *conn
-	excludes [][]string
-	onPush   func(c *conn) error
+	mu     sync.Mutex
+	cur    *conn
+	specs  []sshx.PushSpec
+	onPush func(c *conn) error
+	// result is what a successful Push reports.
+	result sshx.PushResult
 }
 
 func (tr *pipeTransport) Open(ctx context.Context) (*sshx.Session, error) {
@@ -111,23 +118,47 @@ func (tr *pipeTransport) Open(ctx context.Context) (*sshx.Session, error) {
 	}, nil
 }
 
-func (tr *pipeTransport) Push(ctx context.Context, root, dest string, excludes []string) (sshx.PushResult, error) {
-	if dest != root {
-		if err := os.MkdirAll(dest, 0o700); err != nil {
+func (tr *pipeTransport) Push(ctx context.Context, spec sshx.PushSpec) (sshx.PushResult, error) {
+	if spec.Tree != spec.Dest {
+		if err := copyInto(ctx, spec.Tree, spec.Dest); err != nil {
 			return sshx.PushResult{}, err
 		}
-		if out, err := exec.CommandContext(ctx, "cp", "-R", root+"/.", dest).CombinedOutput(); err != nil {
-			return sshx.PushResult{}, fmt.Errorf("copy to %s: %w: %s", dest, err, out)
+		if spec.Tree != spec.Repo {
+			if err := copyInto(ctx, filepath.Join(spec.Repo, ".git"), filepath.Join(spec.Dest, ".git")); err != nil {
+				return sshx.PushResult{}, err
+			}
+		}
+		if spec.GitOverride != "" {
+			for _, name := range []string{"HEAD", "index"} {
+				data, err := os.ReadFile(filepath.Join(spec.GitOverride, name))
+				if err != nil {
+					return sshx.PushResult{}, err
+				}
+				if err := os.WriteFile(filepath.Join(spec.Dest, ".git", name), data, 0o600); err != nil {
+					return sshx.PushResult{}, err
+				}
+			}
 		}
 	}
 	tr.mu.Lock()
-	tr.excludes = append(tr.excludes, excludes)
-	hook, c := tr.onPush, tr.cur
+	tr.specs = append(tr.specs, spec)
+	hook, c, res := tr.onPush, tr.cur, tr.result
 	tr.mu.Unlock()
 	if hook != nil {
 		return sshx.PushResult{}, hook(c)
 	}
-	return sshx.PushResult{}, nil
+	return res, nil
+}
+
+// copyInto copies the contents of src into dest; -f replaces git's read-only objects.
+func copyInto(ctx context.Context, src, dest string) error {
+	if err := os.MkdirAll(dest, 0o700); err != nil {
+		return err
+	}
+	if out, err := exec.CommandContext(ctx, "cp", "-Rf", src+"/.", dest).CombinedOutput(); err != nil {
+		return fmt.Errorf("copy to %s: %w: %s", dest, err, out)
+	}
+	return nil
 }
 
 func (tr *pipeTransport) Pull(_ context.Context, root string, files []string, dest string) error {
@@ -150,10 +181,90 @@ func (tr *pipeTransport) Pull(_ context.Context, root string, files []string, de
 	return nil
 }
 
+// scriptTransport replays a fixed remote-exec stdout and ssh stderr.
+type scriptTransport struct {
+	stdout []byte
+	stderr string
+	code   int
+	// hold keeps stdout open until stdin is closed, as a live host would.
+	hold bool
+}
+
+func (tr *scriptTransport) Open(context.Context) (*sshx.Session, error) {
+	sink := &stdinSink{closed: make(chan struct{})}
+	stdout := io.Reader(bytes.NewReader(tr.stdout))
+	if tr.hold {
+		stdout = io.MultiReader(stdout, untilClosed(sink.closed))
+	}
+	return &sshx.Session{
+		Stdin:  sink,
+		Stdout: stdout,
+		Stderr: strings.NewReader(tr.stderr),
+		Wait:   func() (int, error) { return tr.code, nil },
+	}, nil
+}
+
+func (tr *scriptTransport) Push(context.Context, sshx.PushSpec) (sshx.PushResult, error) {
+	return sshx.PushResult{}, errors.New("push on a scripted session")
+}
+
+func (tr *scriptTransport) Pull(context.Context, string, []string, string) error {
+	return errors.New("pull on a scripted session")
+}
+
+// stdinSink discards what is written to a scripted session.
+type stdinSink struct {
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (s *stdinSink) Write(b []byte) (int, error) { return len(b), nil }
+
+func (s *stdinSink) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return nil
+}
+
+// untilClosed reads nothing and ends when its channel closes.
+type untilClosed chan struct{}
+
+func (c untilClosed) Read([]byte) (int, error) {
+	<-c
+	return 0, io.EOF
+}
+
+// frames encodes a remote-exec stdout that starts with a current hello.
+func frames(t *testing.T, rest ...func(w io.Writer) error) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	hello, err := json.Marshal(proto.Hello{Protocol: proto.Protocol, Version: "test", OS: "linux", Arch: "amd64", TimeUnixMs: time.Now().UnixMilli()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.WriteFrame(&buf, proto.TypeHello, hello); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range rest {
+		if err := f(&buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return buf.Bytes()
+}
+
+// frame returns a writer of one frame for frames.
+func frame(typ proto.Type, body string) func(io.Writer) error {
+	return func(w io.Writer) error { return proto.WriteFrame(w, typ, []byte(body)) }
+}
+
+// connRefused is ssh's stderr for a host that refuses the connection.
+const connRefused = "ssh: connect to host h port 22: Connection refused"
+
 // fixture is a git repository with local and remote state directories.
+// slot is the host directory of slot 1.
 type fixture struct {
-	root, state, remoteState, home string
-	tr                             *pipeTransport
+	root, state, remoteState, home, slot string
+	tr                                   *pipeTransport
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -168,7 +279,11 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{root: root, state: t.TempDir(), remoteState: t.TempDir(), home: home}
+	slots, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{root: root, state: t.TempDir(), remoteState: t.TempDir(), home: home, slot: filepath.Join(slots, "slot-1")}
 	f.tr = &pipeTransport{server: &remote.Server{
 		Version:     "test",
 		StateDir:    f.remoteState,
@@ -200,34 +315,71 @@ func (f *fixture) write(t *testing.T, rel, content string) {
 	}
 }
 
-// runRemote runs argv through Exec against the in-process host.
-func (f *fixture) runRemote(stdout, stderr *os.File, proj *config.Project, argv ...string) Outcome {
-	if proj == nil {
-		proj = &config.Project{}
+// commit commits the index and returns the full sha of HEAD.
+func (f *fixture) commit(t *testing.T) string {
+	t.Helper()
+	f.git(t, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "c")
+	out, err := exec.Command("git", "-C", f.root, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return Exec(ExecParams{
+	return strings.TrimSpace(string(out))
+}
+
+// params is a run of argv in the host's main copy, all output to out.
+func (f *fixture) params(out *os.File, argv ...string) ExecParams {
+	return ExecParams{
 		Params: Params{
 			Root:      f.root,
 			Host:      testHost,
 			Version:   "test",
-			Stderr:    stderr,
+			Stderr:    out,
 			Transport: f.tr,
 		},
-		Project:  proj,
+		Project:  &config.Project{},
 		Argv:     argv,
 		Cwd:      f.root,
 		StateDir: f.state,
 		Environ:  os.Environ(),
 		Home:     f.home,
-		Stdout:   stdout,
-	})
+		Stdout:   out,
+	}
+}
+
+// slotParams is params in slot 1. Commit runs use it: the fixture's main
+// copy is the root itself, so only a slot receives the export.
+func (f *fixture) slotParams(out *os.File, argv ...string) ExecParams {
+	p := f.params(out, argv...)
+	p.Remote, p.Slot = f.slot, 1
+	return p
+}
+
+// runRemote runs argv through Exec against the in-process host.
+func (f *fixture) runRemote(stdout, stderr *os.File, proj *config.Project, argv ...string) Outcome {
+	p := f.params(stderr, argv...)
+	p.Stdout = stdout
+	if proj != nil {
+		p.Project = proj
+	}
+	return Exec(p)
+}
+
+// hostState is the host's state directory of the copy at root.
+func (f *fixture) hostState(root string) string {
+	sum := sha256.Sum256([]byte(root))
+	return filepath.Join(f.remoteState, "repos", hex.EncodeToString(sum[:])[:16])
 }
 
 // remoteManifest reads the manifest the host stored for the root.
 func (f *fixture) remoteManifest(t *testing.T) ([]string, bool) {
 	t.Helper()
-	sum := sha256.Sum256([]byte(f.root))
-	data, err := os.ReadFile(filepath.Join(f.remoteState, "repos", hex.EncodeToString(sum[:])[:16], "manifest"))
+	return f.remoteManifestAt(t, f.root)
+}
+
+// remoteManifestAt reads the manifest the host stored for the copy at root.
+func (f *fixture) remoteManifestAt(t *testing.T, root string) ([]string, bool) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(f.hostState(root), "manifest"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false
 	}
@@ -354,7 +506,7 @@ func TestSignalDeath(t *testing.T) {
 }
 
 var (
-	startRe   = regexp.MustCompile(`^\[sendaway\] ` + testHost + ` [a-z0-9]+-[a-z0-9]+ · sync \d+\.\d{2}s$`)
+	startRe   = regexp.MustCompile(`^\[sendaway\] ` + testHost + `(?: slot \d+)? [a-z0-9]+-[a-z0-9]+ · sync \d+\.\d{2}s · run (r-\d{8}-\d{6}-[0-9a-f]{4})$`)
 	trailerRe = regexp.MustCompile(`^\[sendaway\] ` + testHost + ` exit 0 · \d+\.\ds · run (r-\d{8}-\d{6}-[0-9a-f]{4}) · log (\S+)$`)
 )
 
@@ -492,10 +644,10 @@ func TestExcludeComposition(t *testing.T) {
 		t.Fatalf("outcome = %+v\n%s", o, got)
 	}
 
-	if len(f.tr.excludes) != 1 {
-		t.Fatalf("pushes = %d, want 1", len(f.tr.excludes))
+	if len(f.tr.specs) != 1 {
+		t.Fatalf("pushes = %d, want 1", len(f.tr.specs))
 	}
-	gotEx := slices.Sorted(slices.Values(f.tr.excludes[0]))
+	gotEx := slices.Sorted(slices.Values(f.tr.specs[0].Excludes))
 	// A withheld directory is excluded whole so it is not created empty on the host.
 	wantEx := []string{"/.env", "/build/", "/config/.npmrc", "/debug.log", "/fixtures/private", "/out[1]/", "/src/secrets"}
 	if !slices.Equal(gotEx, wantEx) {
@@ -597,5 +749,437 @@ func TestSlotRunsBesideMainCopy(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the main copy's run did not finish after the slot run released it")
+	}
+}
+
+// ownLines returns sendaway's lines in the output of out.
+func ownLines(t *testing.T, out *os.File) []string {
+	t.Helper()
+	own, _ := split(readAll(t, out))
+	return own
+}
+
+// exportDir is the local export of the fixture's slot.
+func (f *fixture) exportDir() string {
+	return filepath.Join(f.state, "exports", export.Key(f.slot))
+}
+
+func TestCommitRunSendsCommitTree(t *testing.T) {
+	f := newFixture(t)
+	f.write(t, "b.txt", "b\n")
+	f.write(t, ".env", "TOKEN=x\n")
+	f.write(t, "skip/x", "x\n")
+	f.git(t, "add", "b.txt", ".env", "skip/x")
+	sha := f.commit(t)
+	f.write(t, "a.txt", "changed\n")
+	f.write(t, "c.txt", "untracked\n")
+	if err := os.Remove(filepath.Join(f.root, "b.txt")); err != nil {
+		t.Fatal(err)
+	}
+	f.write(t, "o.txt", "overlay\n")
+
+	out := tempFile(t, "out")
+	p := f.slotParams(out, "sh", "-c", "cat a.txt b.txt o.txt .git/HEAD; [ -e c.txt ] || echo no-c")
+	p.Project = &config.Project{Exclude: []string{"skip"}}
+	p.Commit = "HEAD"
+	p.Overlays = []string{"o.txt"}
+	o := Exec(p)
+	got := readAll(t, out)
+	if o != (Outcome{}) {
+		t.Fatalf("outcome = %+v\n%s", o, got)
+	}
+	if _, other := split(got); !slices.Equal(other, []string{"a", "b", "overlay", sha, "no-c"}) {
+		t.Fatalf("command lines = %q\n%s", other, got)
+	}
+	sent, ok := f.remoteManifestAt(t, f.slot)
+	if want := []string{"a.txt", "b.txt", "o.txt"}; !ok || !slices.Equal(sent, want) {
+		t.Fatalf("request manifest = %q (stored %v), want %q", sent, ok, want)
+	}
+	if len(f.tr.specs) != 1 {
+		t.Fatalf("pushes = %d, want 1", len(f.tr.specs))
+	}
+	spec := f.tr.specs[0]
+	wantSpec := sshx.PushSpec{
+		Tree:        filepath.Join(f.exportDir(), "tree"),
+		Repo:        f.root,
+		GitOverride: filepath.Join(f.exportDir(), "git"),
+		Dest:        f.slot,
+	}
+	if ex := slices.Sorted(slices.Values(spec.Excludes)); !slices.Equal(ex, []string{"/.env", "/skip"}) {
+		t.Errorf("excludes = %q, want [/.env /skip]", ex)
+	}
+	spec.Excludes = nil
+	if !reflect.DeepEqual(spec, wantSpec) {
+		t.Errorf("push spec = %+v\nwant %+v", spec, wantSpec)
+	}
+	if notSent := "[sendaway] not sent (secret-like): .env, skip/x"; !slices.Contains(ownLines(t, out), notSent) {
+		t.Errorf("missing %q in:\n%s", notSent, got)
+	}
+}
+
+func TestCommitRunPullToFetched(t *testing.T) {
+	f := newFixture(t)
+	f.commit(t)
+	out := tempFile(t, "out")
+	p := f.slotParams(out, "sh", "-c", "mkdir -p dist && echo built > dist/out.txt")
+	p.Project = &config.Project{Pull: []string{"dist"}}
+	p.Commit = "HEAD"
+	o := Exec(p)
+	got := readAll(t, out)
+	if o != (Outcome{}) {
+		t.Fatalf("outcome = %+v\n%s", o, got)
+	}
+	meta, err := runlog.Open(f.state, nil).Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := runlog.Open(f.state, nil).FetchedDir(meta.ID)
+	data, err := os.ReadFile(filepath.Join(dir, "dist", "out.txt"))
+	if err != nil || string(data) != "built\n" {
+		t.Fatalf("fetched dist/out.txt = %q, %v", data, err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.root, "dist")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a commit run wrote into the work tree: %v", err)
+	}
+	if want := "[sendaway] pulled files are in " + dir; !slices.Contains(ownLines(t, out), want) {
+		t.Errorf("missing %q in:\n%s", want, got)
+	}
+}
+
+func TestCommitRunNoFallback(t *testing.T) {
+	f := newFixture(t)
+	f.commit(t)
+	tr := &scriptTransport{stderr: connRefused, code: sshLost}
+
+	out := tempFile(t, "out")
+	p := f.slotParams(out, "true")
+	p.Transport = tr
+	p.Commit = "HEAD"
+	o := Exec(p)
+	got := readAll(t, out)
+	if o != (Outcome{Code: ExitFailure}) {
+		t.Fatalf("outcome = %+v\n%s", o, got)
+	}
+	reason := "testhost unreachable (Connection refused); a --commit run does not fall back to a local run"
+	if lastLine(got) != linePrefix+reason {
+		t.Fatalf("last line = %q, want %q", lastLine(got), linePrefix+reason)
+	}
+	meta, err := runlog.Open(f.state, nil).Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Code != ExitFailure || meta.Error != reason {
+		t.Errorf("meta code %d, error %q", meta.Code, meta.Error)
+	}
+
+	normal := f.slotParams(tempFile(t, "normal"), "true")
+	normal.Transport = tr
+	if o := Exec(normal); o != (Outcome{Local: true}) {
+		t.Errorf("a normal run must still fall back: %+v", o)
+	}
+}
+
+func TestCommitRunMeta(t *testing.T) {
+	f := newFixture(t)
+	first := f.commit(t)
+	f.write(t, "o.txt", "o\n")
+
+	lockPath := export.LockPath(f.state, export.Key(f.slot))
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l, err := lock.Acquire(context.Background(), lockPath, []byte(`{}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := tempFile(t, "out")
+	p := f.slotParams(out, "cat", ".git/HEAD")
+	p.Commit = "HEAD"
+	p.Overlays = []string{"o.txt"}
+	done := make(chan Outcome, 1)
+	go func() { done <- Exec(p) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(readAll(t, out), "waiting for lock") {
+		if time.Now().After(deadline) {
+			_ = l.Release()
+			t.Fatalf("the run never waited for the local lock:\n%s", readAll(t, out))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// HEAD moves while the run waits; the run keeps the commit it resolved.
+	f.write(t, "later.txt", "l\n")
+	f.git(t, "add", "later.txt")
+	f.commit(t)
+	if err := l.Release(); err != nil {
+		t.Fatal(err)
+	}
+	o := <-done
+	got := readAll(t, out)
+	if o != (Outcome{}) {
+		t.Fatalf("outcome = %+v\n%s", o, got)
+	}
+	if _, other := split(got); !slices.Equal(other, []string{first}) {
+		t.Errorf("host HEAD = %q, want %s", other, first)
+	}
+	meta, err := runlog.Open(f.state, nil).Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Commit != first || !slices.Equal(meta.Overlays, []string{"o.txt"}) || meta.Fingerprint != "" {
+		t.Errorf("meta commit %q, overlays %q, fingerprint %q; want %s, [o.txt], empty", meta.Commit, meta.Overlays, meta.Fingerprint, first)
+	}
+}
+
+func TestCommitRunCwdMissing(t *testing.T) {
+	f := newFixture(t)
+	f.write(t, ".gitignore", "build/\n")
+	f.git(t, "add", ".gitignore")
+	sha := f.commit(t)
+	f.write(t, "newdir/f.txt", "f\n")
+	if err := os.MkdirAll(filepath.Join(f.root, "build"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("unignored files", func(t *testing.T) {
+		out := tempFile(t, "out")
+		p := f.slotParams(out, "pwd")
+		p.Commit = "HEAD"
+		p.Cwd = filepath.Join(f.root, "newdir")
+		o := Exec(p)
+		got := readAll(t, out)
+		if o != (Outcome{Code: ExitFailure}) {
+			t.Fatalf("outcome = %+v\n%s", o, got)
+		}
+		if want := linePrefix + "cwd newdir does not exist in commit " + sha[:12]; lastLine(got) != want {
+			t.Fatalf("last line = %q, want %q", lastLine(got), want)
+		}
+	})
+	t.Run("ignored", func(t *testing.T) {
+		out := tempFile(t, "out")
+		p := f.slotParams(out, "pwd")
+		p.Commit = "HEAD"
+		p.Cwd = filepath.Join(f.root, "build")
+		o := Exec(p)
+		got := readAll(t, out)
+		if o != (Outcome{}) {
+			t.Fatalf("outcome = %+v\n%s", o, got)
+		}
+		if _, other := split(got); !slices.Equal(other, []string{filepath.Join(f.slot, "build")}) {
+			t.Errorf("command ran in %q, want %s", other, filepath.Join(f.slot, "build"))
+		}
+	})
+}
+
+func TestLabelInRequest(t *testing.T) {
+	f := newFixture(t)
+	out := tempFile(t, "out")
+	p := f.params(out, "sh", "-c", "cat '"+filepath.Join(f.hostState(f.root), "lock")+"'; echo")
+	p.Label = "make test*"
+	o := Exec(p)
+	got := readAll(t, out)
+	if o != (Outcome{}) {
+		t.Fatalf("outcome = %+v\n%s", o, got)
+	}
+	_, other := split(got)
+	var holder struct {
+		Run   string `json:"run"`
+		Label string `json:"label"`
+	}
+	if len(other) != 1 || json.Unmarshal([]byte(other[0]), &holder) != nil {
+		t.Fatalf("remote lock holder = %q", other)
+	}
+	meta, err := runlog.Open(f.state, nil).Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if holder.Run != meta.ID || holder.Label != "make test*" {
+		t.Errorf("holder run %q, label %q; want %s, \"make test*\"", holder.Run, holder.Label, meta.ID)
+	}
+}
+
+func TestStartLineRunID(t *testing.T) {
+	f := newFixture(t)
+	out := tempFile(t, "out")
+	o := f.runRemote(out, out, nil, "true")
+	got := readAll(t, out)
+	if o != (Outcome{}) {
+		t.Fatalf("outcome = %+v\n%s", o, got)
+	}
+	var start []string
+	for _, l := range ownLines(t, out) {
+		if m := startRe.FindStringSubmatch(l); m != nil {
+			start = m
+		}
+	}
+	if start == nil {
+		t.Fatalf("no start line:\n%s", got)
+	}
+	trailer := trailerRe.FindStringSubmatch(lastLine(got))
+	if trailer == nil || trailer[1] != start[1] {
+		t.Fatalf("start line names run %s, trailer %q", start[1], lastLine(got))
+	}
+}
+
+func TestInfoFrameRejectedInExec(t *testing.T) {
+	f := newFixture(t)
+	out := tempFile(t, "out")
+	p := f.params(out, "true")
+	p.Transport = &scriptTransport{stdout: frames(t, frame(proto.TypeInfo, `{"cpus":1}`)), hold: true}
+	o := Exec(p)
+	got := readAll(t, out)
+	if o != (Outcome{Code: ExitFailure}) {
+		t.Fatalf("outcome = %+v\n%s", o, got)
+	}
+	if want := "[sendaway] protocol error from remote-exec: unexpected frame type 0x07"; !slices.Contains(ownLines(t, out), want) {
+		t.Fatalf("missing %q in:\n%s", want, got)
+	}
+}
+
+func TestForgetRemovesExport(t *testing.T) {
+	f := newFixture(t)
+	f.commit(t)
+	commitRun := func(t *testing.T) {
+		t.Helper()
+		out := tempFile(t, "run")
+		p := f.slotParams(out, "true")
+		p.Commit = "HEAD"
+		if o := Exec(p); o != (Outcome{}) {
+			t.Fatalf("commit run outcome = %+v\n%s", o, readAll(t, out))
+		}
+		if _, err := os.Stat(f.exportDir()); err != nil {
+			t.Fatalf("no export after a commit run: %v", err)
+		}
+	}
+	forget := func(out *os.File) Outcome {
+		return Forget(Params{Root: f.root, Remote: f.slot, Slot: 1, Host: testHost, Version: "test", Stderr: out, Transport: f.tr}, f.state)
+	}
+
+	t.Run("removed", func(t *testing.T) {
+		commitRun(t)
+		out := tempFile(t, "forget")
+		if o := forget(out); o != (Outcome{}) {
+			t.Fatalf("forget outcome = %+v\n%s", o, readAll(t, out))
+		}
+		if _, err := os.Lstat(f.exportDir()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("export left after forget: %v", err)
+		}
+	})
+	t.Run("in use", func(t *testing.T) {
+		commitRun(t)
+		l, err := lock.Acquire(context.Background(), export.LockPath(f.state, export.Key(f.slot)), []byte(`{}`), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = l.Release() }()
+		out := tempFile(t, "forget")
+		if o := forget(out); o != (Outcome{}) {
+			t.Fatalf("forget outcome = %+v\n%s", o, readAll(t, out))
+		}
+		if want := linePrefix + "local export in use; left in place: " + f.exportDir(); lastLine(readAll(t, out)) != want {
+			t.Errorf("last line = %q, want %q", lastLine(readAll(t, out)), want)
+		}
+		if _, err := os.Stat(f.exportDir()); err != nil {
+			t.Errorf("export removed while its lock was held: %v", err)
+		}
+	})
+}
+
+func TestCommitRunVanished(t *testing.T) {
+	cases := []struct {
+		name   string
+		commit string
+		result sshx.PushResult
+		want   Outcome
+		line   string
+	}{
+		{"commit tree", "HEAD", sshx.PushResult{VanishedTree: true}, Outcome{Code: ExitFailure}, "sync failed: files vanished from the export"},
+		{"commit git", "HEAD", sshx.PushResult{VanishedGit: true}, Outcome{}, "some files vanished during sync"},
+		{"normal tree", "", sshx.PushResult{VanishedTree: true}, Outcome{}, "some files vanished during sync"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.commit(t)
+			f.tr.result = tc.result
+			out := tempFile(t, "out")
+			p := f.slotParams(out, "touch", "ran")
+			p.Commit = tc.commit
+			o := Exec(p)
+			got := readAll(t, out)
+			if o != tc.want {
+				t.Fatalf("outcome = %+v, want %+v\n%s", o, tc.want, got)
+			}
+			if !slices.Contains(ownLines(t, out), linePrefix+tc.line) {
+				t.Fatalf("missing %q in:\n%s", tc.line, got)
+			}
+			_, err := os.Stat(filepath.Join(f.slot, "ran"))
+			if ran := err == nil; ran != (tc.want == Outcome{}) {
+				t.Errorf("command ran = %v (%v)", ran, err)
+			}
+		})
+	}
+}
+
+func TestCommitRunOverlayLine(t *testing.T) {
+	f := newFixture(t)
+	sha := f.commit(t)
+	for i := range 7 {
+		f.write(t, "ov/"+strconv.Itoa(i), "x")
+	}
+	for i := range 5 {
+		f.write(t, "five/"+strconv.Itoa(i), "x")
+	}
+	cases := []struct {
+		name     string
+		overlays []string
+		want     string
+	}{
+		{"none", nil, "commit " + sha[:12]},
+		{"five", []string{"five"}, "commit " + sha[:12] + " with overlays: five/0, five/1, five/2, five/3, five/4"},
+		{"seven", []string{"ov"}, "commit " + sha[:12] + " with overlays: ov/0, ov/1, ov/2, ov/3, ov/4, and 2 more"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := tempFile(t, "out")
+			p := f.slotParams(out, "true")
+			p.Commit = "HEAD"
+			p.Overlays = tc.overlays
+			o := Exec(p)
+			got := readAll(t, out)
+			if o != (Outcome{}) {
+				t.Fatalf("outcome = %+v\n%s", o, got)
+			}
+			own := ownLines(t, out)
+			i := slices.IndexFunc(own, startRe.MatchString)
+			if i < 0 || i+1 >= len(own) {
+				t.Fatalf("no start line followed by another:\n%s", got)
+			}
+			if own[i+1] != linePrefix+tc.want {
+				t.Fatalf("line after start = %q\nwant %q", own[i+1], linePrefix+tc.want)
+			}
+		})
+	}
+}
+
+func TestPruneExportsFailureContinues(t *testing.T) {
+	f := newFixture(t)
+	if err := os.WriteFile(filepath.Join(f.state, "exports"), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := tempFile(t, "out")
+	o := f.runRemote(out, out, nil, "true")
+	got := readAll(t, out)
+	if o != (Outcome{}) {
+		t.Fatalf("outcome = %+v\n%s", o, got)
+	}
+	if !strings.HasPrefix(lastLine(got), linePrefix+"prune exports: ") {
+		t.Fatalf("last line = %q, want a prune exports failure", lastLine(got))
+	}
+	meta, err := runlog.Open(f.state, nil).Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Code != 0 || meta.Error != "" {
+		t.Errorf("meta code %d, error %q", meta.Code, meta.Error)
 	}
 }

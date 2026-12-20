@@ -168,6 +168,7 @@ func (wr *writer) send(t proto.Type) {
 
 // session is one remote-exec conversation.
 type session struct {
+	op   string // the request's op; only ps accepts an info frame
 	con  *console
 	sess *sshx.Session
 	kill context.CancelFunc
@@ -180,11 +181,13 @@ type session struct {
 	gotExit  chan struct{}
 	exit     proto.Exit
 	end      chan struct{}
-	endErr   error // a protocol violation; set before end closes
+	endErr   error  // a protocol violation; set before end closes
+	info     []byte // body of the info frame; set before end closes
 }
 
-// open starts remote-exec and the goroutines reading its stdout and stderr.
-func open(tr Transport, con *console) (*session, error) {
+// open starts remote-exec for a request of op and the goroutines reading its
+// stdout and stderr.
+func open(tr Transport, con *console, op string) (*session, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	sess, err := tr.Open(ctx)
 	if err != nil {
@@ -192,6 +195,7 @@ func open(tr Transport, con *console) (*session, error) {
 		return nil, err
 	}
 	s := &session{
+		op:       op,
 		con:      con,
 		sess:     sess,
 		kill:     cancel,
@@ -253,11 +257,21 @@ func (s *session) read() {
 			}
 			exitSeen = true
 			close(s.gotExit)
+		case proto.TypeInfo:
+			if s.op != proto.OpPs {
+				s.endErr = unexpectedFrame(t)
+				return
+			}
+			s.info = body
 		default:
-			s.endErr = fmt.Errorf("unexpected frame type 0x%02x", byte(t))
+			s.endErr = unexpectedFrame(t)
 			return
 		}
 	}
+}
+
+func unexpectedFrame(t proto.Type) error {
+	return fmt.Errorf("unexpected frame type 0x%02x", byte(t))
 }
 
 // request writes the request line and starts the writer, which pings from now on.

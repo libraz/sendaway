@@ -14,9 +14,8 @@ package run
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -27,6 +26,7 @@ import (
 
 	"github.com/libraz/sendaway/internal/config"
 	"github.com/libraz/sendaway/internal/envfilter"
+	"github.com/libraz/sendaway/internal/export"
 	"github.com/libraz/sendaway/internal/lock"
 	"github.com/libraz/sendaway/internal/proto"
 	"github.com/libraz/sendaway/internal/runlog"
@@ -41,9 +41,9 @@ const ExitFailure = 125
 type Transport interface {
 	// Open starts `sendaway remote-exec` on the host.
 	Open(ctx context.Context) (*sshx.Session, error)
-	// Push syncs root to dest on the host, skipping the anchored, unescaped
-	// exclude entries.
-	Push(ctx context.Context, root, dest string, excludes []string) (sshx.PushResult, error)
+	// Push syncs spec.Tree and the .git of spec.Repo to spec.Dest on the host,
+	// skipping the anchored, unescaped exclude entries.
+	Push(ctx context.Context, spec sshx.PushSpec) (sshx.PushResult, error)
 	// Pull copies root-relative files from the host's root into dest.
 	Pull(ctx context.Context, root string, files []string, dest string) error
 }
@@ -94,6 +94,13 @@ type ExecParams struct {
 	Environ []string
 	Home    string
 	Stdout  *os.File
+	// Commit is the unresolved revision of a commit run; empty for a run of
+	// the work tree.
+	Commit string
+	// Overlays are root-relative paths whose work tree state replaces the commit's.
+	Overlays []string
+	// Label is the short description of the command the host shows in ps.
+	Label string
 }
 
 // remoteRoot is the root of the copy on the host.
@@ -130,6 +137,8 @@ type execution struct {
 	store *runlog.Store
 	rec   *runlog.Run
 	meta  runlog.Meta
+	// exported is the export a commit run sends.
+	exported *export.Result
 }
 
 // Exec runs p.Argv on the host and returns how the process must end. Every
@@ -153,6 +162,15 @@ func (x *execution) run() Outcome {
 	if err := checkRoot(p.Root); err != nil {
 		return x.fail(err.Error())
 	}
+	// Resolved before the lock, so a wait does not move the commit.
+	var commit string
+	if p.Commit != "" {
+		sha, err := export.Resolve(p.Root, p.Commit)
+		if err != nil {
+			return x.fail(err.Error())
+		}
+		commit = sha
+	}
 	x.in = watchInterrupts()
 	defer x.in.stop()
 
@@ -163,7 +181,8 @@ func (x *execution) run() Outcome {
 	}
 	x.rec = rec
 	x.con.setLog(rec.Log)
-	x.meta = runlog.Meta{Argv: p.Argv, Cwd: p.Cwd, Root: p.Root, Slot: p.Slot, Host: p.Host, StartUnixMS: x.start.UnixMilli()}
+	x.meta = runlog.Meta{Argv: p.Argv, Cwd: p.Cwd, Root: p.Root, Slot: p.Slot, Host: p.Host, StartUnixMS: x.start.UnixMilli(),
+		Commit: commit, Overlays: p.Overlays}
 
 	l, err := x.lock()
 	if err != nil {
@@ -174,8 +193,11 @@ func (x *execution) run() Outcome {
 	}
 	defer func() { _ = l.Release() }()
 
-	pl, err := buildPlan(p.Root, p.Project.Exclude)
+	pl, err := x.plan()
 	if err != nil {
+		if sig := x.in.signal(); sig != 0 {
+			return x.interrupted(sig)
+		}
 		return x.failRecorded(err.Error())
 	}
 	x.meta.Fingerprint = pl.fingerprint
@@ -189,14 +211,35 @@ func (x *execution) run() Outcome {
 	return x.remote(pl, req)
 }
 
-// lock takes the local lock of the host copy, printing a line while it waits.
-func (x *execution) lock() (*lock.Lock, error) {
-	dir := filepath.Join(x.p.StateDir, "locks")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+// commitRun reports whether the run sends a commit instead of the work tree.
+func (x *execution) commitRun() bool { return x.meta.Commit != "" }
+
+// plan builds what the push sends: the work tree, or for a commit run the
+// export prepared under the local lock.
+func (x *execution) plan() (*plan, error) {
+	p := x.p
+	if !x.commitRun() {
+		return buildPlan(p.Root, p.Project.Exclude)
+	}
+	ex, err := export.Prepare(x.in.ctx, export.PrepareParams{
+		Root: p.Root, State: p.StateDir, Remote: p.remoteRoot(), Commit: x.meta.Commit, Overlays: p.Overlays,
+	})
+	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(x.p.remoteRoot()))
-	name := filepath.Join(dir, hex.EncodeToString(sum[:])[:16]+".lock")
+	x.exported = ex
+	if err := checkCommitCwd(p.Root, p.Cwd, ex); err != nil {
+		return nil, err
+	}
+	return buildCommitPlan(p.Root, p.Project.Exclude, ex)
+}
+
+// lock takes the local lock of the host copy, printing a line while it waits.
+func (x *execution) lock() (*lock.Lock, error) {
+	name := export.LockPath(x.p.StateDir, export.Key(x.p.remoteRoot()))
+	if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+		return nil, err
+	}
 	holder, _ := json.Marshal(localHolder{Argv: x.p.Argv, StartedUnixMs: x.start.UnixMilli(), Run: x.rec.ID})
 	return lock.Acquire(x.in.ctx, name, holder, func(cur []byte) {
 		var h localHolder
@@ -229,6 +272,7 @@ func (x *execution) request(pl *plan) *proto.Request {
 		Artifacts:   proj.Artifacts,
 		MergeOutput: x.merge,
 		MinFree:     x.p.MinFree,
+		Label:       x.p.Label,
 	}
 }
 
@@ -239,7 +283,7 @@ type pushDone struct {
 
 // remote runs the session: hello, request, push, the command and collection.
 func (x *execution) remote(pl *plan, req *proto.Request) Outcome {
-	s, err := open(x.p.Transport, x.con)
+	s, err := open(x.p.Transport, x.con, proto.OpExec)
 	if err != nil {
 		return x.failRecorded(err.Error())
 	}
@@ -247,6 +291,8 @@ func (x *execution) remote(pl *plan, req *proto.Request) Outcome {
 		switch {
 		case ph.sig != 0:
 			return x.interrupted(ph.sig)
+		case ph.reason != "" && x.commitRun():
+			return x.failRecorded(fmt.Sprintf("%s unreachable (%s); a --commit run does not fall back to a local run", x.p.Host, ph.reason))
 		case ph.reason != "":
 			x.con.line(fmt.Sprintf("%s unreachable (%s), running locally", x.p.Host, ph.reason))
 			x.discard()
@@ -272,8 +318,9 @@ func (x *execution) remote(pl *plan, req *proto.Request) Outcome {
 	defer stopPush()
 	pushed := make(chan pushDone, 1)
 	syncStart := time.Now()
+	spec := sshx.PushSpec{Tree: pl.tree, Repo: x.p.Root, GitOverride: pl.gitOverride, Dest: x.p.remoteRoot(), Excludes: pl.excludes}
 	go func() {
-		res, err := x.p.Transport.Push(pushCtx, x.p.Root, x.p.remoteRoot(), pl.excludes)
+		res, err := x.p.Transport.Push(pushCtx, spec)
 		pushed <- pushDone{res, err}
 	}()
 	var pr pushDone
@@ -295,6 +342,10 @@ func (x *execution) remote(pl *plan, req *proto.Request) Outcome {
 	}
 	syncTime := time.Since(syncStart)
 	x.meta.SyncMS = syncTime.Milliseconds()
+	// The export belongs to sendaway alone, so a file vanishing from it is a fault.
+	if pr.err == nil && x.commitRun() && pr.res.VanishedTree {
+		pr.err = errors.New("files vanished from the export")
+	}
 	if pr.err != nil {
 		e := s.finish(false)
 		msg := "sync failed: " + pr.err.Error()
@@ -328,8 +379,11 @@ func (x *execution) hostLabel() string {
 
 // startLines prints the start line and the lines that follow it.
 func (x *execution) startLines(s *session, pl *plan, res sshx.PushResult, syncTime time.Duration) {
-	x.con.line(fmt.Sprintf("%s %s-%s · sync %.2fs", x.hostLabel(), s.hello.OS, s.hello.Arch, syncTime.Seconds()))
-	if res.Vanished {
+	x.con.line(fmt.Sprintf("%s %s-%s · sync %.2fs · run %s", x.hostLabel(), s.hello.OS, s.hello.Arch, syncTime.Seconds(), x.rec.ID))
+	if x.exported != nil {
+		x.con.line(commitLine(x.exported.Commit, x.exported.OverlayFiles))
+	}
+	if res.VanishedTree || res.VanishedGit {
 		x.con.line("some files vanished during sync")
 	}
 	if len(pl.notSent) > 0 {
@@ -339,7 +393,7 @@ func (x *execution) startLines(s *session, pl *plan, res sshx.PushResult, syncTi
 		x.con.line(w)
 	}
 	if pl.ignoreCase {
-		if names := caseMismatches(x.p.Root, res.Transferred); len(names) > 0 {
+		if names := caseMismatches(pl.tree, res.Transferred); len(names) > 0 {
 			x.con.line("name differs only in case from the file on disk (case-only rename?): " + strings.Join(names, ", "))
 		}
 	}
@@ -383,11 +437,19 @@ func (x *execution) collect(ex *proto.Exit) string {
 		if len(ex.Collect) == 0 {
 			return ""
 		}
-		if err := checkDest(x.p.Root, ex.Collect); err != nil {
+		// A commit run's outputs come from another state than the work tree.
+		dest := x.p.Root
+		if x.commitRun() {
+			dest = x.store.FetchedDir(x.rec.ID)
+		}
+		if err := checkDest(dest, ex.Collect); err != nil {
 			return err.Error()
 		}
-		if err := x.p.Transport.Pull(x.in.ctx, x.p.remoteRoot(), ex.Collect, x.p.Root); err != nil {
+		if err := x.p.Transport.Pull(x.in.ctx, x.p.remoteRoot(), ex.Collect, dest); err != nil {
 			return "pull failed: " + err.Error()
+		}
+		if x.commitRun() {
+			x.con.line("pulled files are in " + dest)
 		}
 		return ""
 	}
@@ -451,6 +513,10 @@ func (x *execution) record(code, sig int, errText string, modified []string) Out
 	}
 	if err := x.store.Prune(); err != nil {
 		x.con.line("prune run records: " + err.Error())
+	}
+	holder, _ := json.Marshal(localHolder{Argv: []string{"sendaway", "prune exports"}, StartedUnixMs: time.Now().UnixMilli(), Run: x.rec.ID})
+	if err := export.Prune(x.p.StateDir, export.Key(x.p.remoteRoot()), holder, time.Now()); err != nil {
+		x.con.line("prune exports: " + err.Error())
 	}
 	return Outcome{Code: code, Signal: syscall.Signal(sig)}
 }

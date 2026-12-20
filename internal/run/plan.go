@@ -7,8 +7,10 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/libraz/sendaway/internal/export"
 	"github.com/libraz/sendaway/internal/manifest"
 	"github.com/libraz/sendaway/internal/secret"
 )
@@ -16,13 +18,17 @@ import (
 const (
 	// largestShown is how many of the biggest files a large-tree warning names.
 	largestShown = 5
-	// modifiedShown is how many modified files the modified warning names.
+	// modifiedShown is how many files the modified warning and the commit line name.
 	modifiedShown = 5
 	mib           = 1 << 20
 )
 
 // plan is what a push sends and what it leaves behind.
 type plan struct {
+	// tree is the directory the files are sent from.
+	tree string
+	// gitOverride holds the HEAD and index sent over the copy's; empty in a normal run.
+	gitOverride string
 	// send is the request manifest: the local manifest minus notSent.
 	send []string
 	// excludes are the anchored rsync excludes, not yet escaped.
@@ -46,14 +52,41 @@ func buildPlan(root string, exclude []string) (*plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := os.OpenRoot(root)
+	p := &plan{tree: root, fingerprint: m.Fingerprint(), ignoreCase: gitBool(root, "core.ignorecase")}
+	withheld, err := p.split(m, root, exclude)
+	if err != nil {
+		return nil, err
+	}
+	p.excludes = composeExcludes(ignored, withheld, exclude)
+	return p, nil
+}
+
+// buildCommitPlan is buildPlan for a commit run: the files are the export's,
+// which has no ignored files, and the fingerprint stays empty.
+func buildCommitPlan(root string, exclude []string, ex *export.Result) (*plan, error) {
+	m, err := manifest.FromDir(ex.Tree, ex.Paths)
+	if err != nil {
+		return nil, err
+	}
+	p := &plan{tree: ex.Tree, gitOverride: ex.GitDir, ignoreCase: gitBool(root, "core.ignorecase")}
+	withheld, err := p.split(m, ex.Tree, exclude)
+	if err != nil {
+		return nil, err
+	}
+	p.excludes = composeExcludes(nil, withheld, exclude)
+	return p, nil
+}
+
+// split divides the files of m, read from dir, into sent and secret-like or
+// excluded ones, adds the warnings and returns the scopes to exclude.
+func (p *plan) split(m *manifest.Manifest, dir string, exclude []string) ([]string, error) {
+	r, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = r.Close() }()
 	read := func(rel string) ([]byte, error) { return r.ReadFile(filepath.FromSlash(rel)) }
 
-	p := &plan{fingerprint: m.Fingerprint(), ignoreCase: gitBool(root, "core.ignorecase")}
 	sent := make(map[string]bool, len(m.Entries))
 	var withheld []string
 	for _, rel := range m.Paths() {
@@ -65,7 +98,6 @@ func buildPlan(root string, exclude []string) (*plan, error) {
 		p.send = append(p.send, rel)
 		sent[rel] = true
 	}
-	p.excludes = composeExcludes(ignored, withheld, exclude)
 
 	if total := m.TotalSize(); total > manifest.LargeTreeBytes {
 		var big []string
@@ -84,7 +116,35 @@ func buildPlan(root string, exclude []string) (*plan, error) {
 	if len(outside) > 0 {
 		p.warnings = append(p.warnings, "symlinks pointing outside the repository are sent but dangle on the host: "+strings.Join(outside, ", "))
 	}
-	return p, nil
+	return withheld, nil
+}
+
+// checkCommitCwd refuses a working directory below root that the commit lacks
+// while the work tree has tracked or unignored files in it. An ignored or
+// empty directory is left for the host to create.
+func checkCommitCwd(root, cwd string, ex *export.Result) error {
+	if cwd == root {
+		return nil
+	}
+	rel, err := filepath.Rel(root, cwd)
+	if err != nil {
+		return err
+	}
+	rel = filepath.ToSlash(rel)
+	if slices.ContainsFunc(ex.Paths, func(p string) bool { return strings.HasPrefix(p, rel+"/") }) {
+		return nil
+	}
+	out, err := exec.Command("git", "-C", root, "--literal-pathspecs", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", rel).Output()
+	if err != nil {
+		if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+			return fmt.Errorf("git ls-files: %s", strings.TrimSpace(string(ee.Stderr)))
+		}
+		return fmt.Errorf("git ls-files: %w", err)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return fmt.Errorf("cwd %s does not exist in commit %s", rel, ex.Commit[:12])
 }
 
 // composeExcludes anchors every entry at the root. Ignored directories keep
@@ -183,6 +243,23 @@ func checkDest(root string, files []string) error {
 		}
 	}
 	return nil
+}
+
+// commitLine names the commit of a commit run and its expanded overlays.
+func commitLine(sha string, overlays []string) string {
+	s := "commit " + sha[:12]
+	if len(overlays) == 0 {
+		return s
+	}
+	shown, more := overlays, 0
+	if len(overlays) > modifiedShown {
+		shown, more = overlays[:modifiedShown], len(overlays)-modifiedShown
+	}
+	s += " with overlays: " + strings.Join(shown, ", ")
+	if more > 0 {
+		s += fmt.Sprintf(", and %d more", more)
+	}
+	return s
 }
 
 // modifiedLine is the warning for synced files the remote run changed.
