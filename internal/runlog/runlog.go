@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"time"
 )
@@ -26,6 +27,8 @@ const (
 	artifactsDir = "artifacts"
 	fetchedDir   = "fetched"
 )
+
+var runIDPattern = regexp.MustCompile(`^r-[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$`)
 
 // ErrNoRuns is returned by Latest when nothing has been recorded.
 var ErrNoRuns = errors.New("no runs recorded")
@@ -103,7 +106,7 @@ func (r *Run) Dir() string { return r.dir }
 // ArtifactsDir returns the directory for collected artifacts.
 func (r *Run) ArtifactsDir() string { return filepath.Join(r.dir, artifactsDir) }
 
-// Record closes the log, writes meta.json for the run (setting m.ID) and prunes old runs.
+// Record closes the log, writes meta.json for the run (setting m.ID).
 func (r *Run) Record(m Meta) error {
 	m.ID = r.ID
 	closeErr := r.Log.Close()
@@ -117,9 +120,6 @@ func (r *Run) Record(m Meta) error {
 	}
 	if err := os.Rename(tmp, filepath.Join(r.dir, metaName)); err != nil {
 		return fmt.Errorf("write meta: %w", err)
-	}
-	if err := r.store.prune(); err != nil {
-		return err
 	}
 	if closeErr != nil {
 		return fmt.Errorf("close output log: %w", closeErr)
@@ -158,15 +158,25 @@ func idTime(id string) (time.Time, bool) {
 	return t, err == nil
 }
 
-func (s *Store) prune() error {
+// Prune removes runs past MaxRuns or MaxAge. Only runs with meta.json count
+// toward MaxRuns; runs without it are in progress or abandoned and go only past MaxAge.
+func (s *Store) Prune() error {
 	ids, err := s.ids()
 	if err != nil {
 		return err
 	}
 	cutoff := s.now().Add(-MaxAge)
-	for i, id := range ids {
+	recorded := 0
+	for _, id := range ids {
 		t, _ := idTime(id)
-		if i < MaxRuns && !t.Before(cutoff) {
+		remove := t.Before(cutoff)
+		if _, err := os.Stat(filepath.Join(s.dir, id, metaName)); err == nil {
+			recorded++
+			remove = remove || recorded > MaxRuns
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("prune %s: %w", id, err)
+		}
+		if !remove {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(s.dir, id)); err != nil {
@@ -174,6 +184,32 @@ func (s *Store) prune() error {
 		}
 	}
 	return nil
+}
+
+// Get returns the recorded run with the given id.
+func (s *Store) Get(id string) (Meta, error) {
+	if !runIDPattern.MatchString(id) {
+		return Meta{}, fmt.Errorf("invalid run id %q", id)
+	}
+	dir := filepath.Join(s.dir, id)
+	if _, err := os.Stat(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Meta{}, fmt.Errorf("run %q not found", id)
+		}
+		return Meta{}, fmt.Errorf("read run %s: %w", id, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, metaName))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Meta{}, fmt.Errorf("run %q has no record yet (still running or abandoned)", id)
+		}
+		return Meta{}, fmt.Errorf("read meta %s: %w", id, err)
+	}
+	var m Meta
+	if err := json.Unmarshal(data, &m); err != nil {
+		return Meta{}, fmt.Errorf("parse meta %s: %w", id, err)
+	}
+	return m, nil
 }
 
 // List returns the recorded runs, newest first. Runs without meta.json are skipped.

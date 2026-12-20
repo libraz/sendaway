@@ -9,12 +9,10 @@ import (
 	"time"
 )
 
-func TestRecordAndPrune(t *testing.T) {
-	state := t.TempDir()
-	clock := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
-	s := Open(state, func() time.Time { return clock })
-
-	record := func(host string) Meta {
+// recorder returns a helper that creates and records a run at the store's clock.
+func recorder(t *testing.T, s *Store) func(host string) *Run {
+	t.Helper()
+	return func(host string) *Run {
 		t.Helper()
 		r, err := s.Create()
 		if err != nil {
@@ -29,12 +27,17 @@ func TestRecordAndPrune(t *testing.T) {
 				t.Fatalf("bad dir %s: %v %v", d, fi, err)
 			}
 		}
-		m := Meta{Argv: []string{"make"}, Host: host, Fingerprint: "fp"}
-		if err := r.Record(m); err != nil {
+		if err := r.Record(Meta{Argv: []string{"make"}, Host: host, Fingerprint: "fp"}); err != nil {
 			t.Fatal(err)
 		}
-		return Meta{ID: r.ID}
+		return r
 	}
+}
+
+func TestRecordDoesNotPrune(t *testing.T) {
+	clock := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	s := Open(t.TempDir(), func() time.Time { return clock })
+	record := recorder(t, s)
 
 	first := record("a")
 	if got, _ := os.ReadFile(filepath.Join(s.Dir(first.ID), logName)); string(got) != "hello\n" {
@@ -45,8 +48,7 @@ func TestRecordAndPrune(t *testing.T) {
 		t.Fatalf("latest = %+v, %v", latest, err)
 	}
 
-	// Count limit: 100 newest are kept.
-	for range MaxRuns + 5 {
+	for range MaxRuns {
 		clock = clock.Add(time.Second)
 		record("b")
 	}
@@ -54,11 +56,8 @@ func TestRecordAndPrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ms) != MaxRuns {
-		t.Fatalf("kept %d runs, want %d", len(ms), MaxRuns)
-	}
-	if _, err := os.Stat(s.Dir(first.ID)); !os.IsNotExist(err) {
-		t.Fatalf("oldest run not pruned: %v", err)
+	if len(ms) != MaxRuns+1 {
+		t.Fatalf("kept %d runs before Prune, want %d", len(ms), MaxRuns+1)
 	}
 	for i := 1; i < len(ms); i++ {
 		if ms[i-1].ID <= ms[i].ID {
@@ -66,12 +65,90 @@ func TestRecordAndPrune(t *testing.T) {
 		}
 	}
 
-	// Age limit: runs older than 14 days go on the next record.
-	clock = clock.Add(MaxAge + time.Hour)
-	record("c")
+	if err := s.Prune(); err != nil {
+		t.Fatal(err)
+	}
 	ms, _ = s.List()
-	if len(ms) != 1 || ms[0].Host != "c" {
+	if len(ms) != MaxRuns {
+		t.Fatalf("kept %d runs after Prune, want %d", len(ms), MaxRuns)
+	}
+	if _, err := os.Stat(s.Dir(first.ID)); !os.IsNotExist(err) {
+		t.Fatalf("oldest run not pruned: %v", err)
+	}
+}
+
+func TestPruneKeepsInProgress(t *testing.T) {
+	clock := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	s := Open(t.TempDir(), func() time.Time { return clock })
+	record := recorder(t, s)
+
+	running, err := s.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range MaxRuns + 5 {
+		clock = clock.Add(time.Second)
+		record("b")
+		if err := s.Prune(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ms, err := s.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) != MaxRuns {
+		t.Fatalf("kept %d recorded runs, want %d", len(ms), MaxRuns)
+	}
+	if _, err := os.Stat(running.Dir()); err != nil {
+		t.Fatalf("in-progress run removed: %v", err)
+	}
+
+	// Past MaxAge the run without meta.json goes too.
+	clock = clock.Add(MaxAge + time.Hour)
+	if err := s.Prune(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(running.Dir()); !os.IsNotExist(err) {
+		t.Fatalf("stale in-progress run not pruned: %v", err)
+	}
+	if ms, _ = s.List(); len(ms) != 0 {
 		t.Fatalf("after age prune: %d runs", len(ms))
+	}
+}
+
+func TestGet(t *testing.T) {
+	clock := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	// Each Create gets its own second, so the two ids never collide.
+	s := Open(t.TempDir(), func() time.Time { clock = clock.Add(time.Second); return clock })
+	r, err := s.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := r.ID
+	done, err := s.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := done.Record(Meta{Host: "h"}); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := s.Get(done.ID)
+	if err != nil || m.ID != done.ID || m.Host != "h" {
+		t.Fatalf("Get = %+v, %v", m, err)
+	}
+	for _, c := range []struct{ id, want string }{
+		{"../x", `invalid run id "../x"`},
+		{"", `invalid run id ""`},
+		{"r-20261001-120000-00é0", `invalid run id "r-20261001-120000-00é0"`},
+		{"--help", `invalid run id "--help"`},
+		{"r-20261001-120000-0000", `run "r-20261001-120000-0000" not found`},
+		{pending, `run "` + pending + `" has no record yet (still running or abandoned)`},
+	} {
+		if _, err := s.Get(c.id); err == nil || err.Error() != c.want {
+			t.Errorf("Get(%q) error = %v, want %q", c.id, err, c.want)
+		}
 	}
 }
 

@@ -127,6 +127,7 @@ type execution struct {
 	con   *console
 	merge bool
 	in    *interrupts
+	store *runlog.Store
 	rec   *runlog.Run
 	meta  runlog.Meta
 }
@@ -155,7 +156,8 @@ func (x *execution) run() Outcome {
 	x.in = watchInterrupts()
 	defer x.in.stop()
 
-	rec, err := runlog.Open(p.StateDir, nil).Create()
+	x.store = runlog.Open(p.StateDir, nil)
+	rec, err := x.store.Create()
 	if err != nil {
 		return x.fail(err.Error())
 	}
@@ -446,6 +448,9 @@ func (x *execution) record(code, sig int, errText string, modified []string) Out
 	x.meta.Modified = modified
 	if err := x.rec.Record(x.meta); err != nil {
 		x.con.line("record run: " + err.Error())
+	}
+	if err := x.store.Prune(); err != nil {
+		x.con.line("prune run records: " + err.Error())
 	}
 	return Outcome{Code: code, Signal: syscall.Signal(sig)}
 }
