@@ -54,12 +54,13 @@ type conn struct {
 	lost            atomic.Bool
 }
 
-// cut drops the connection the way a dead network would.
+// cut drops the connection the way a dead network would. The host's output
+// closes first, so the exit frame it writes on seeing stdin end never arrives.
 func (c *conn) cut() {
 	c.lost.Store(true)
-	_ = c.inR.Close()
 	_ = c.outW.Close()
 	_ = c.errW.Close()
+	_ = c.inR.Close()
 }
 
 // pipeTransport serves sessions with an in-process remote.Server over pipes.
