@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -170,5 +171,95 @@ func TestTryAcquire(t *testing.T) {
 
 	if _, _, err := TryAcquire(filepath.Join(t.TempDir(), "no", "dir.lock"), nil); err == nil {
 		t.Fatal("expected an error for a missing directory")
+	}
+}
+
+func TestProbe(t *testing.T) {
+	t.Run("missing", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "none.lock")
+		held, holder, err := Probe(path)
+		if err != nil || held || holder != nil {
+			t.Fatalf("Probe = %v, %q, %v", held, holder, err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("probe created the file: %v", err)
+		}
+	})
+
+	t.Run("free keeps holder", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "x.lock")
+		l, err := Acquire(context.Background(), path, []byte("old-holder"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Release(); err != nil {
+			t.Fatal(err)
+		}
+		held, _, err := Probe(path)
+		if err != nil || held {
+			t.Fatalf("Probe = %v, %v; want free", held, err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != "old-holder" {
+			t.Fatalf("holder = %q, %v; want unchanged", got, err)
+		}
+	})
+
+	t.Run("held exclusively", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "x.lock")
+		l, err := Acquire(context.Background(), path, []byte("me"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = l.Release() }()
+		held, holder, err := Probe(path)
+		if err != nil || !held || string(holder) != "me" {
+			t.Fatalf("Probe = %v, %q, %v; want held by me", held, holder, err)
+		}
+		got, _ := os.ReadFile(path)
+		if string(got) != "me" {
+			t.Fatalf("holder = %q; want unchanged", got)
+		}
+	})
+
+	t.Run("concurrent probes see free", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "x.lock")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// A shared lock held by one probe-like fd must not make another probe busy.
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+			t.Fatal(err)
+		}
+		held, _, err := Probe(path)
+		if err != nil || held {
+			t.Fatalf("Probe = %v, %v; want free beside a shared lock", held, err)
+		}
+	})
+}
+
+func TestAcquireRetriesOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.lock")
+	first, err := Acquire(context.Background(), path, []byte("a"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(pollInterval / 5)
+		_ = first.Release()
+	}()
+	waited := false
+	l, err := Acquire(context.Background(), path, []byte("b"), func([]byte) { waited = true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Release() }()
+	if waited {
+		t.Fatal("onWait called although the holder released within pollInterval")
 	}
 }

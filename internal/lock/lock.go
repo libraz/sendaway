@@ -27,10 +27,10 @@ type Lock struct {
 
 // Acquire takes the exclusive lock on path, creating the file if needed.
 //
-// If the lock is already held, onWait (when non-nil) is called once with the
-// current holder bytes, which may be empty or unparsable, and Acquire then
-// waits until the lock is free or ctx is done. On success the file content is
-// replaced by holder. When ctx ends first, Acquire returns ctx.Err().
+// If the lock is still held after one retry pollInterval later, onWait (when
+// non-nil) is called once with the current holder bytes, which may be empty
+// or unparsable, and Acquire then waits until the lock is free or ctx is done.
+// On success the file content is replaced by holder. When ctx ends first, Acquire returns ctx.Err().
 func Acquire(ctx context.Context, path string, holder []byte, onWait func(current []byte)) (*Lock, error) {
 	f, err := openFile(path)
 	if err != nil {
@@ -39,6 +39,10 @@ func Acquire(ctx context.Context, path string, holder []byte, onWait func(curren
 	l := &Lock{f: f}
 
 	locked, err := tryLock(f)
+	if err == nil && !locked {
+		// A momentary holder (a probe, a release in flight) is not worth a notice.
+		locked, err = retryLock(ctx, f)
+	}
 	if err == nil && !locked {
 		if onWait != nil {
 			cur, _ := io.ReadAll(io.NewSectionReader(f, 0, maxHolderRead))
@@ -56,15 +60,20 @@ func Acquire(ctx context.Context, path string, holder []byte, onWait func(curren
 	return l, nil
 }
 
-// TryAcquire takes the exclusive lock on path without waiting, creating the
-// file if needed. It reports false, with a nil Lock, when another holder has
-// it. On success the file content is replaced by holder.
+// TryAcquire takes the exclusive lock on path without waiting beyond one retry
+// after pollInterval, creating the file if needed. It reports false, with a
+// nil Lock, when another holder has it. On success the file content is
+// replaced by holder.
 func TryAcquire(path string, holder []byte) (*Lock, bool, error) {
 	f, err := openFile(path)
 	if err != nil {
 		return nil, false, err
 	}
 	locked, err := tryLock(f)
+	if err == nil && !locked {
+		time.Sleep(pollInterval)
+		locked, err = tryLock(f)
+	}
 	if err == nil && locked {
 		err = writeHolder(f, holder)
 	}
@@ -73,6 +82,33 @@ func TryAcquire(path string, holder []byte) (*Lock, bool, error) {
 		return nil, false, err
 	}
 	return &Lock{f: f}, true, nil
+}
+
+// Probe reports whether path is locked by another holder, without creating the
+// file or changing its content. A missing file is not held. When held, holder
+// carries up to maxHolderRead bytes of the holder record.
+//
+// It takes a shared lock, so concurrent probes never see each other as holders.
+func Probe(path string) (held bool, holder []byte, err error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, fmt.Errorf("open lock file: %w", err)
+	}
+	defer f.Close()
+
+	ok, err := flockNB(f, syscall.LOCK_SH)
+	if err != nil {
+		return false, nil, err
+	}
+	if ok {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		return false, nil, nil
+	}
+	cur, _ := io.ReadAll(io.NewSectionReader(f, 0, maxHolderRead))
+	return true, cur, nil
 }
 
 // Release unlocks and closes the lock file. Further calls are no-ops.
@@ -98,8 +134,24 @@ func openFile(path string) (*os.File, error) {
 
 // tryLock attempts a non-blocking exclusive lock and reports whether it won.
 func tryLock(f *os.File) (bool, error) {
+	return flockNB(f, syscall.LOCK_EX)
+}
+
+// retryLock waits one pollInterval, then tries the exclusive lock once more.
+func retryLock(ctx context.Context, f *os.File) (bool, error) {
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-time.After(pollInterval):
+	}
+	return tryLock(f)
+}
+
+// flockNB attempts a non-blocking flock of the given kind and reports whether
+// it won.
+func flockNB(f *os.File, how int) (bool, error) {
 	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB)
 		switch {
 		case err == nil:
 			return true, nil
