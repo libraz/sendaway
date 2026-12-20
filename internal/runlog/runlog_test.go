@@ -1,9 +1,11 @@
 package runlog
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -173,6 +175,42 @@ func TestTreeChanged(t *testing.T) {
 	}
 	if !m.TreeChanged("abd") {
 		t.Error("different fingerprint not reported as changed")
+	}
+}
+
+func TestMetaCommit(t *testing.T) {
+	sha := "0123456789abcdef0123456789abcdef01234567"
+	overlays := []string{"a/b.go", "c"}
+	full := Meta{Commit: sha, Overlays: overlays, Fingerprint: "fp"}
+	data, err := json.Marshal(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Meta
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Commit != sha || !reflect.DeepEqual(back.Overlays, overlays) {
+		t.Fatalf("round trip = %+v", back)
+	}
+
+	empty, err := json.Marshal(Meta{Fingerprint: "fp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(empty, &keys); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"commit", "overlays"} {
+		if _, ok := keys[k]; ok {
+			t.Errorf("empty Meta encodes key %q", k)
+		}
+	}
+
+	// A commit run's tree is the commit, so a fingerprint mismatch is not a change.
+	if full.TreeChanged("other") {
+		t.Error("commit run reported tree as changed")
 	}
 }
 

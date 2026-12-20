@@ -47,6 +47,10 @@ type Meta struct {
 	Code        int      `json:"code"`
 	Signal      int      `json:"signal,omitempty"`
 	Modified    []string `json:"modified,omitempty"`
+	// Commit is the full sha of a commit run.
+	Commit string `json:"commit,omitempty"`
+	// Overlays are the overlay paths exactly as given.
+	Overlays []string `json:"overlays,omitempty"`
 	// Fingerprint is an opaque tree fingerprint taken before the push.
 	Fingerprint string `json:"fingerprint"`
 	Error       string `json:"error,omitempty"`
@@ -260,4 +264,10 @@ func (s *Store) LogPath(id string) string { return filepath.Join(s.Dir(id), logN
 func (s *Store) FetchedDir(id string) string { return filepath.Join(s.Dir(id), fetchedDir) }
 
 // TreeChanged reports whether the run's stored fingerprint differs from current.
-func (m Meta) TreeChanged(current string) bool { return m.Fingerprint != current }
+// A commit run's tree is the commit, so it never reports a change.
+func (m Meta) TreeChanged(current string) bool {
+	if m.Commit != "" {
+		return false
+	}
+	return m.Fingerprint != current
+}
