@@ -14,8 +14,11 @@ In the order they appear.
 | `waiting for remote lock (held by run <id>, <time>)` | The host's lock for the copy is held, for example by another workstation. `... (held by unknown)` when unreadable, and when `fetch` or `forget` holds it. |
 | `remote clock differs from local by <d>; make may misjudge mtimes` | Clock difference over 2 s. |
 | `remote state missing; locally deleted files may linger — run 'sendaway forget' to start clean` | The host has a project directory but no record of the previous push. |
+| `previous sync to this copy did not finish; build outputs may be stale — run 'sendaway forget' to start clean` | The host session that last pushed to this copy ended before it recorded the modification times it adjusted (for example the host process was killed). The copy may hold build outputs older than the sources. |
+| `cannot adjust mtimes: <error>` | The host could not read, restore, raise or store the modification times of replaced files (see [How it works](how-it-works.md#4-session)). The run continues. |
 | `cannot measure free space on <path>: <error>` | The host could not read the free space; the run continues without the `min_free` check. |
 | `freed <size> (removed <root>, last used <age> ago)` | The host removed an idle copy (another project's, or this project's own slot) to reach `min_free`. One line per removed copy. |
+| `largest sendaway copies on this filesystem:` followed by up to five lines `  <size>  <root>  (last used <age> ago[, in use][, this copy])` and `sendaway copies hold <size> of <size> used on <path>` | Printed before `remote disk low` when the host refuses for lack of space, so the lines show what fills the filesystem. Every sendaway copy on it is listed, largest first and by root for equal sizes. `in use` marks a copy whose lock is held, `this copy` the project's own copy. The last line adds up the outermost copies only and is left out when the used space cannot be read. |
 | `<host> <os>-<arch> · sync <s>s` | Start line, once the push has finished. `<os>-<arch>` is the host's, for example `linux-amd64`. In a slot the host reads `<host> slot <n>`. |
 | `some files vanished during sync` | rsync reported files that disappeared during the transfer. |
 | `not sent (secret-like): <path>, ...` | Files withheld by the secret rules or `exclude:`. |
@@ -27,6 +30,7 @@ In the order they appear.
 | `artifacts not collected: <path> (<reason>), ...` | After a failed run, artifacts refused (`symlink`, `elf`, `macho`, `pe`, `ar`, `limit`). `artifacts not collected: <error>` if the copy failed. |
 | `remote run modified <n> synced files (not copied back): <paths> … and <k> more — add this target to local: or list the files in pull:` | The command changed, replaced or deleted synced files that were not collected. At most five paths are named; `… and <k> more` appears only past five. |
 | `<host> exit <n> · <s>s · run <id> · log <path>` | Trailer. `killed by signal <n>` replaces `exit <n>` when the command died by a signal. `<path>` is the run's `output.log`. In a slot the host reads `<host> slot <n>`. |
+| `prune run records: <error>` | Deleting old [run records](how-it-works.md#9-run-records) failed after the run's own record was written. |
 
 The trailer is the last line of a completed run. It is also printed after an interrupt, with `killed by signal <n>` for the signal that interrupted the shim.
 
@@ -69,10 +73,27 @@ A failing run prints one of these as its last line and exits with 125. No traile
 | `remote-exec exited <n> without a result` | The host process ended with no exit frame. |
 | `remote-exec ended before the push` | The host session ended before it was ready. |
 | `cancelled` | The host stopped the session (a cancel, a closed connection, or 30 s without a ping). |
-| `record run: <error>` | The run record could not be written. |
+| `record run: <error>` | The run's `meta.json` could not be written. |
 | ssh's own message | The connection failed before hello for a reason that is not a fallback case, for example `Permission denied (publickey).` or `Host key verification failed.`. ssh's stderr is shown as is. When it is empty, the line is `remote-exec exited <n> without a result`. |
 
-Commands other than a run print the same `[sendaway] <message>` form on failure, for example `[sendaway] fetch failed: <error>`, `[sendaway] no runs recorded` and `[sendaway] unknown command "<name>" (see 'sendaway help')`.
+Commands other than a run print the same `[sendaway] <message>` form on failure, for example `[sendaway] fetch failed: <error>`, `[sendaway] no runs recorded` (`last` outside a project) and `[sendaway] unknown command "<name>" (see 'sendaway help')`.
+
+## Run selection
+
+`fetch` and `last` print one of these and exit with 125 when they cannot pick a run. `fetch` uses the project's root and the slot selected by `SENDAWAY_SLOT`; `last` uses the root only.
+
+| Line | Cause |
+|---|---|
+| `usage error: --run needs a run id` | `--run` is the last argument. |
+| `invalid run id "<id>"` | The value is not of the form `r-<yyyymmdd>-<hhmmss>-<4 hex digits>`, including an empty value. A value starting with `-` is read as an id. |
+| `run "<id>" not found` | No run directory has that id. |
+| `run "<id>" has no record yet (still running or abandoned)` | The run has no `meta.json`: it is still running, or its shim died. |
+| `run "<id>" belongs to "<root>", not this project` | The run was recorded for another project. |
+| `run "<id>" ran in slot <n>, not slot <m>` | `fetch --run` names a run of another slot of this project; `<n>` is the run's slot and `<m>` the selected one. |
+| `run "<id>" is not the latest run of this copy; the host copy has changed since` | `fetch --run` names a run that has a newer record in the same root and slot. |
+| `no runs recorded for this project` | No recorded run has this project's root (`fetch`, `last`). |
+| `no runs recorded for slot <n> of this project` | `fetch` with slot `<n>` (not 0) selected, and no recorded run has this project's root. |
+| `no runs recorded for <the main copy\|slot <n>> of this project (latest run is in slot <m>; set SENDAWAY_SLOT=<m>)` | `fetch`: the project has runs, but none in the selected copy. For slot 0 the hint reads `unset SENDAWAY_SLOT`. |
 
 ## Exit codes
 

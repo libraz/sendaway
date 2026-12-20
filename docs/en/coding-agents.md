@@ -33,7 +33,7 @@ Tests that need secret files run with `sendaway local <cmd>`.
 - Exit 125 with no trailer is sendaway's own failure; the last `[sendaway]` line says why, for example `connection lost during run — result unknown`. A command that itself exits 125 still gets a trailer reading `exit 125`.
 - `sendaway last` prints the command, host, times, result, any modified files and the path of `output.log`. The log holds the full output of the run.
 - A warning `remote run modified N synced files (not copied back)` means the command rewrote tracked files on the host and the local tree did not receive them. A formatter or code generator belongs in `local:`, or its outputs in `pull:`.
-- `sendaway fetch <path>` brings a root-relative file from the host into the latest run's `fetched/` directory without touching the local tree.
+- `sendaway fetch <path>` brings a root-relative file from the host's copy, as it is now, into the `fetched/` directory of the project's newest run in the selected slot (`SENDAWAY_SLOT`), without touching the local tree. `--run <id>` names the run instead.
 
 ## Output filters
 

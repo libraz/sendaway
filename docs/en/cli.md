@@ -14,9 +14,9 @@ The binary acts as `sendaway` only under that name. Under any other name (the sh
 | [`which`](#which) | Show where a command would run |
 | [`run`](#run) | Run a command on the host, ignoring the rules |
 | [`local`](#local) | Run a command locally, ignoring the rules |
-| [`fetch`](#fetch) | Copy paths from the host into the latest run |
+| [`fetch`](#fetch) | Copy paths from the host into a run of this copy |
 | [`runs`](#runs) | List recorded runs |
-| [`last`](#last) | Summarize the latest run |
+| [`last`](#last) | Summarize the latest run of this project, or a given run |
 | [`shell`](#shell) | Open a login shell in the project directory on the host |
 | [`forget`](#forget) | Remove the project's copy and state from the host |
 | [`version`](#version) | Print the version and protocol |
@@ -119,12 +119,21 @@ Runs the real command locally regardless of the rules, with `SENDAWAY_PASSTHROUG
 ## fetch
 
 ```
-sendaway fetch <path...>
+sendaway fetch [--run <id>] <path...>
 ```
 
-Copies root-relative paths from the host's copy of the project (the one selected by `SENDAWAY_SLOT`, see [Slots](configuration.md#slots)) into the `fetched/` directory of the most recent recorded run (`${XDG_STATE_HOME:-~/.local/state}/sendaway/runs/<id>/fetched/`), keeping their relative layout. The local tree is not changed. The most recent run is the newest record on this machine, which is not necessarily one of this project.
+Copies root-relative paths from the host's copy of the project (the one selected by `SENDAWAY_SLOT`, see [Slots](configuration.md#slots)) into the `fetched/` directory of a recorded run (`${XDG_STATE_HOME:-~/.local/state}/sendaway/runs/<id>/fetched/`), keeping their relative layout. The local tree is not changed.
 
-The same checks as `pull:` apply: directories are copied recursively; missing paths, symlinks, native binaries and archives are refused (`pull refused: <path> (<reason>)`). Prints nothing on success. Exit 0, or 125 on failure, including `no runs recorded` when no run exists. Fetch waits for the host's lock for that copy, so it queues behind a running command.
+Fetch takes the copy's current content, not its content as of the run that receives the files. That holds while another session is running a command in the copy as well. The run that receives the files is chosen like this:
+
+- Without `--run`, the newest recorded run whose project root is this project and whose slot is the selected one.
+- With `--run <id>`, that run. It must belong to this project and to the selected slot, and it must be the newest record of this copy. A run with a newer record in the same copy is refused, because the files would be filed under a record that no longer matches the copy.
+
+`--run` is recognized only as the first argument, so `fetch <path> --run <id>` treats `--run` and the id as paths, which the checks below refuse. A value starting with `-` is taken as a run id.
+
+The same checks as `pull:` apply: directories are copied recursively; missing paths, symlinks, native binaries and archives are refused (`pull refused: <path> (<reason>)`). Prints nothing on success. Exit 0, or 125 on failure. Fetch waits for the host's lock for that copy, so it queues behind a running command.
+
+Failures of the run selection exit 125 with a line from [Run selection](output-and-exit-codes.md#run-selection): no recorded run for this project, slot or copy (with the slot to select when another slot of the project has runs), a `--run` value that is not a run id, unknown, still without a record, or from another project or slot, and a run that is not the newest of this copy. `fetch --run <id>` without a path fails with `usage error: fetch needs at least one path`.
 
 ## runs
 
@@ -143,10 +152,10 @@ The fields are the run id, host, result (`exit N`, `signal N`, or `failed` when 
 ## last
 
 ```
-sendaway last
+sendaway last [--run <id>]
 ```
 
-Summarizes the newest run:
+Summarizes a recorded run:
 
 ```
 run:      r-20250101-120000-ab12
@@ -161,7 +170,9 @@ log:      /Users/you/.local/state/sendaway/runs/r-20250101-120000-ab12/output.lo
 (tree changed since this run)
 ```
 
-`error:` appears for a run that failed inside sendaway, `modified:` when the host changed synced files, and the final line when the tree changed since the run. Exit 0, or 125 with `no runs recorded` when there is none.
+Inside a project (a `.sendaway.yml` above the current directory; the file is not validated) it summarizes the newest run of that project in any slot. Elsewhere it summarizes the newest run on this machine. `--run <id>` summarizes that run instead: inside a project it must belong to the project, in any slot and of any age, and elsewhere any recorded run is accepted. `--run` must be the first argument; any other argument fails with `usage error: this command takes no arguments`.
+
+`error:` appears for a run that failed inside sendaway, `modified:` when the host changed synced files, and the final line when the tree changed since the run. Exit 0, or 125 when there is no such run. The lines are `no runs recorded for this project` inside a project, `no runs recorded` elsewhere, and the `--run` lines in [Run selection](output-and-exit-codes.md#run-selection).
 
 ## shell
 

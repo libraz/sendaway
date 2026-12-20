@@ -28,7 +28,7 @@
 
 **実行（run）** — 1 つのコマンドの 1 回の遠隔実行で、振り分けの判断からトレーラーまでを指します。実行には `r-20250101-120000-ab12` のような ID が付き、UTC の開始時刻を含みます。[動作の仕組み](how-it-works.md)
 
-**実行記録** — `${XDG_STATE_HOME:-~/.local/state}/sendaway/runs/<id>/` のディレクトリで、`output.log`、`meta.json`、必要に応じて `artifacts/` と `fetched/` を持ちます。新しい 100 件のうち 14 日以内のものを残します。[動作の仕組み](how-it-works.md#9-実行記録)
+**実行記録** — `${XDG_STATE_HOME:-~/.local/state}/sendaway/runs/<id>/` のディレクトリで、`output.log`、`meta.json`、必要に応じて `artifacts/` と `fetched/` を持ちます。記録済みの実行は新しい 100 件までで、14 日より古いものは残りません。実行中のものは件数に数えず、14 日経つまで残ります。[動作の仕組み](how-it-works.md#9-実行記録)
 
 **実体のバイナリ** — shim が代わりを務めるコマンドです。shim のディレクトリを飛ばして PATH を探して見つけます。[動作の仕組み](how-it-works.md#1-判断)
 

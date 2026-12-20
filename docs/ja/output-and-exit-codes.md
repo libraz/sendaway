@@ -14,8 +14,11 @@ sendaway が追加する行はすべて `[sendaway] ` で始まり、stderr に�
 | `waiting for remote lock (held by run <id>, <time>)` | ホスト側のそのコピーのロックが、たとえば別のワークステーションによって保持されているとき。読めない場合と、`fetch` や `forget` が保持している場合は `... (held by unknown)`。 |
 | `remote clock differs from local by <d>; make may misjudge mtimes` | 時計の差が 2 秒を超えたとき。 |
 | `remote state missing; locally deleted files may linger — run 'sendaway forget' to start clean` | ホストにプロジェクトのディレクトリはあるが、前回の push の記録がないとき。 |
+| `previous sync to this copy did not finish; build outputs may be stale — run 'sendaway forget' to start clean` | このコピーに最後に push したホストのセッションが、調整した更新時刻を記録する前に終わったとき（たとえばホストのプロセスが強制終了されたとき）。コピーに、ソースより古いビルド生成物が残っている可能性がある。 |
+| `cannot adjust mtimes: <error>` | ホストが、置き換えられたファイルの更新時刻を読めなかった、戻せなかった、上げられなかった、または保存できなかった（[動作の仕組み](how-it-works.md#4-セッション)を参照）。実行は続く。 |
 | `cannot measure free space on <path>: <error>` | ホストが空き容量を読めなかったとき。`min_free` のチェックなしで実行は続く。 |
 | `freed <size> (removed <root>, last used <age> ago)` | `min_free` に届くよう、ホストが使われていないコピー（ほかのプロジェクトのもの、またはこのプロジェクト自身のスロット）を削除したとき。削除したコピーごとに 1 行。 |
+| `largest sendaway copies on this filesystem:` と、それに続く最大 5 行の `  <size>  <root>  (last used <age> ago[, in use][, this copy])`、および `sendaway copies hold <size> of <size> used on <path>` | 空き容量不足でホストが拒否する前に表示され、何がファイルシステムを使っているかを示す。そのファイルシステム上のすべての sendaway のコピーを、大きい順（同じサイズなら root 順）に載せる。`in use` はロックが保持されているコピー、`this copy` はこのプロジェクト自身のコピー。最後の行は最も外側のコピーだけを合計し、使用量を読めないときは出ない。 |
 | `<host> <os>-<arch> · sync <s>s` | push の完了後に 1 回出る開始行。`<os>-<arch>` はホストのもので、たとえば `linux-amd64`。スロットでは、ホストの部分が `<host> slot <n>` になる。 |
 | `some files vanished during sync` | 転送中にファイルが消えたと rsync が報告したとき。 |
 | `not sent (secret-like): <path>, ...` | シークレットのルールまたは `exclude:` で送られなかったファイル。 |
@@ -27,6 +30,7 @@ sendaway が追加する行はすべて `[sendaway] ` で始まり、stderr に�
 | `artifacts not collected: <path> (<reason>), ...` | 失敗した実行の後、artifacts が拒否されたとき（`symlink`、`elf`、`macho`、`pe`、`ar`、`limit`）。コピー自体が失敗した場合は `artifacts not collected: <error>`。 |
 | `remote run modified <n> synced files (not copied back): <paths> … and <k> more — add this target to local: or list the files in pull:` | コマンドが、回収されていない同期済みファイルを変更、置換、削除したとき。挙げるパスは最大 5 つで、`… and <k> more` は 5 つを超える場合にだけ付く。 |
 | `<host> exit <n> · <s>s · run <id> · log <path>` | トレーラー。コマンドがシグナルで死んだ場合は、`exit <n>` が `killed by signal <n>` に置き換わる。`<path>` は実行の `output.log`。スロットでは、ホストの部分が `<host> slot <n>` になる。 |
+| `prune run records: <error>` | 実行自身の記録を書いたあと、古い[実行記録](how-it-works.md#9-実行記録)の削除に失敗した。 |
 
 トレーラーは、完了した実行の最後の行です。中断された後にも出力され、その場合は shim を中断したシグナルについて `killed by signal <n>` となります。
 
@@ -69,10 +73,27 @@ sendaway が追加する行はすべて `[sendaway] ` で始まり、stderr に�
 | `remote-exec exited <n> without a result` | ホストのプロセスが、exit フレームなしで終了した。 |
 | `remote-exec ended before the push` | ホストのセッションが、準備できる前に終了した。 |
 | `cancelled` | ホストがセッションを停止した（cancel、接続の切断、ping が 30 秒途絶えた場合）。 |
-| `record run: <error>` | 実行記録を書き込めなかった。 |
+| `record run: <error>` | 実行の `meta.json` を書き込めなかった。 |
 | ssh 自身のメッセージ | hello の前に、フォールバックの対象でない理由で接続が失敗した。たとえば `Permission denied (publickey).` や `Host key verification failed.`。ssh の stderr がそのまま表示される。空の場合、行は `remote-exec exited <n> without a result` になる。 |
 
-実行以外のコマンドも、失敗時は同じ `[sendaway] <message>` の形で表示します。たとえば `[sendaway] fetch failed: <error>`、`[sendaway] no runs recorded`、`[sendaway] unknown command "<name>" (see 'sendaway help')` です。
+実行以外のコマンドも、失敗時は同じ `[sendaway] <message>` の形で表示します。たとえば `[sendaway] fetch failed: <error>`、`[sendaway] no runs recorded`（プロジェクトの外での `last`）、`[sendaway] unknown command "<name>" (see 'sendaway help')` です。
+
+## 実行の選択
+
+`fetch` と `last` は、実行を選べないとき、次のいずれかを表示して 125 で終わります。`fetch` はプロジェクトのルートと `SENDAWAY_SLOT` で選ばれたスロットを使い、`last` はルートだけを使います。
+
+| 行 | 原因 |
+|---|---|
+| `usage error: --run needs a run id` | `--run` が最後の引数になっている。 |
+| `invalid run id "<id>"` | 値が `r-<yyyymmdd>-<hhmmss>-<16 進 4 桁>` の形でない（空の値を含む）。`-` で始まる値は ID として読まれる。 |
+| `run "<id>" not found` | その ID の実行ディレクトリがない。 |
+| `run "<id>" has no record yet (still running or abandoned)` | 実行に `meta.json` がない。実行中か、shim が死んだ。 |
+| `run "<id>" belongs to "<root>", not this project` | その実行は別のプロジェクトで記録された。 |
+| `run "<id>" ran in slot <n>, not slot <m>` | `fetch --run` が、このプロジェクトの別のスロットの実行を指している。`<n>` は実行のスロット、`<m>` は選択中のスロット。 |
+| `run "<id>" is not the latest run of this copy; the host copy has changed since` | `fetch --run` が、同じルートとスロットに、より新しい記録がある実行を指している。 |
+| `no runs recorded for this project` | このプロジェクトのルートを持つ記録済みの実行がない（`fetch`、`last`）。 |
+| `no runs recorded for slot <n> of this project` | `fetch` でスロット `<n>`（0 以外）が選ばれていて、このプロジェクトのルートを持つ記録済みの実行がない。 |
+| `no runs recorded for <the main copy\|slot <n>> of this project (latest run is in slot <m>; set SENDAWAY_SLOT=<m>)` | `fetch`：プロジェクトの実行はあるが、選択中のコピーにはない。スロット 0 の実行が最新のときは、ヒントが `unset SENDAWAY_SLOT` になる。 |
 
 ## 終了コード
 

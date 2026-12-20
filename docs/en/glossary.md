@@ -48,7 +48,7 @@ Terms used across these pages, in alphabetical order. Each entry links to the pa
 
 **run** — One remote execution of a command, from the decision to the trailer. Each run has an id such as `r-20250101-120000-ab12`, which encodes its UTC start time. [How it works](how-it-works.md)
 
-**run record** — The directory `${XDG_STATE_HOME:-~/.local/state}/sendaway/runs/<id>/` holding `output.log`, `meta.json`, and any `artifacts/` and `fetched/` files. The newest 100 records younger than 14 days are kept. [How it works](how-it-works.md#9-run-records)
+**run record** — The directory `${XDG_STATE_HOME:-~/.local/state}/sendaway/runs/<id>/` holding `output.log`, `meta.json`, and any `artifacts/` and `fetched/` files. At most the newest 100 recorded runs are kept, none older than 14 days; a run still in progress is not counted and stays until it is 14 days old. [How it works](how-it-works.md#9-run-records)
 
 **secret set** — Manifest files withheld by the secret name rules, by a token found in `.npmrc` or `.yarnrc.yml`, or by `exclude:`. They are listed in `not sent (secret-like)`. [Security](security.md#secret-files)
 

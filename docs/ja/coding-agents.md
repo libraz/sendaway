@@ -33,7 +33,7 @@ Tests that need secret files run with `sendaway local <cmd>`.
 - トレーラーのない終了コード 125 は sendaway 自身の失敗です。最後の `[sendaway]` 行に理由が書かれます（例：`connection lost during run — result unknown`）。コマンド自身が 125 で終了した場合は、`exit 125` と書かれたトレーラーが出ます。
 - `sendaway last` は、コマンド、ホスト、時刻、結果、変更されたファイル、`output.log` のパスを表示します。ログには実行の出力がすべて入っています。
 - `remote run modified N synced files (not copied back)` という警告は、コマンドがホスト上の追跡ファイルを書き換え、その内容がローカルのツリーに届いていないことを意味します。フォーマッタやコードジェネレータは `local:` に、その出力は `pull:` に入れます。
-- `sendaway fetch <path>` は、ローカルのツリーに触れずに、ホストのルート相対のファイルを最新の実行の `fetched/` ディレクトリへ持ち帰ります。
+- `sendaway fetch <path>` は、ローカルのツリーに触れずに、ホストのコピーにあるルート相対のファイルを現在の内容のまま、選択中のスロット（`SENDAWAY_SLOT`）におけるプロジェクトの最新の実行の `fetched/` ディレクトリへ持ち帰ります。`--run <id>` で実行を指定できます。
 
 ## 出力フィルタ
 
