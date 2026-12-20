@@ -40,12 +40,18 @@ func (ss *session) runRequest(req *proto.Request, dir string) (proto.Exit, error
 	if err := ss.applyDeletions(req.Root, dir, req.Manifest); err != nil {
 		return proto.Exit{}, err
 	}
+	kept := ss.mtimeRestore(req.Root, dir, req.Manifest)
+	pre := stampFiles(req.Root, req.Manifest)
+	// Also runs when the push fails or the session aborts before pushed.
+	adjust := sync.OnceFunc(func() { ss.mtimeAdjust(req.Root, dir, req.Manifest, pre, kept) })
+	defer adjust()
 	ss.send(proto.TypeReady, nil)
 	select {
 	case <-ss.pushed:
 	case <-ss.ctx.Done():
 		return proto.Exit{}, errAborted
 	}
+	adjust()
 	if err := writeManifest(dir, req.Manifest); err != nil {
 		return proto.Exit{}, err
 	}

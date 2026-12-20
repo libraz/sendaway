@@ -174,10 +174,11 @@ func writeFileAtomic(name string, data []byte) error {
 	return err
 }
 
-// stamp is the size and mtime of a synced file.
+// stamp is the size, mtime and file type of a synced file.
 type stamp struct {
 	size  int64
 	mtime time.Time
+	mode  fs.FileMode
 }
 
 // stampFiles records the manifest files that exist; vanished ones are skipped.
@@ -185,7 +186,7 @@ func stampFiles(root string, paths []string) map[string]stamp {
 	m := make(map[string]stamp, len(paths))
 	for _, p := range paths {
 		if info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(p))); err == nil {
-			m[p] = stamp{info.Size(), info.ModTime()}
+			m[p] = stamp{info.Size(), info.ModTime(), info.Mode().Type()}
 		}
 	}
 	return m
