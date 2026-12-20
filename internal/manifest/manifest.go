@@ -54,17 +54,53 @@ func Build(root string) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, rec := range staged {
-		meta, path, ok := strings.Cut(rec, "\t")
-		if ok && strings.HasPrefix(meta, gitlinkMode+" ") {
-			return nil, fmt.Errorf("git submodule %q is not supported", path)
-		}
+	if err := rejectGitlinks(staged); err != nil {
+		return nil, err
 	}
-
 	listed, err := gitZ(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 	if err != nil {
 		return nil, err
 	}
+	return entriesFor(root, listed)
+}
+
+// BuildPaths is Build restricted to the given literal pathspecs: the listing
+// and every check cover only paths within that range.
+func BuildPaths(root string, pathspecs []string) (*Manifest, error) {
+	staged, err := gitZLiteral(root, append([]string{"ls-files", "-z", "--stage", "--"}, pathspecs...)...)
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectGitlinks(staged); err != nil {
+		return nil, err
+	}
+	listed, err := gitZLiteral(root, append([]string{"ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"}, pathspecs...)...)
+	if err != nil {
+		return nil, err
+	}
+	return entriesFor(root, listed)
+}
+
+// FromDir builds a manifest from an explicit list of slash-separated paths
+// under dir, with the same checks and entries as Build.
+func FromDir(dir string, paths []string) (*Manifest, error) {
+	return entriesFor(dir, append([]string(nil), paths...))
+}
+
+// rejectGitlinks fails on any submodule record of a --stage listing.
+func rejectGitlinks(staged []string) error {
+	for _, rec := range staged {
+		meta, path, ok := strings.Cut(rec, "\t")
+		if ok && strings.HasPrefix(meta, gitlinkMode+" ") {
+			return fmt.Errorf("git submodule %q is not supported", path)
+		}
+	}
+	return nil
+}
+
+// entriesFor turns a path listing under root into a manifest. It sorts and
+// de-duplicates listed in place.
+func entriesFor(root string, listed []string) (*Manifest, error) {
 	slices.Sort(listed)
 	listed = slices.Compact(listed)
 
@@ -148,7 +184,16 @@ func (m *Manifest) Fingerprint() string {
 
 // gitZ runs git in root and splits its NUL-terminated output.
 func gitZ(root string, args ...string) ([]string, error) {
-	cmd := exec.Command("git", append([]string{"-C", root}, args...)...) //nolint:gosec // fixed git subcommands; root is the caller's work tree
+	return runGitZ(root, nil, args...)
+}
+
+// gitZLiteral is gitZ with pathspecs taken literally.
+func gitZLiteral(root string, args ...string) ([]string, error) {
+	return runGitZ(root, []string{"--literal-pathspecs"}, args...)
+}
+
+func runGitZ(root string, global []string, args ...string) ([]string, error) {
+	cmd := exec.Command("git", append(append(global, "-C", root), args...)...) //nolint:gosec // fixed git subcommands; root is the caller's work tree
 	out, err := cmd.Output()
 	if err != nil {
 		msg := err.Error()

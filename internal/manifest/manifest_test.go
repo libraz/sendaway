@@ -253,3 +253,104 @@ func TestFingerprint(t *testing.T) {
 		t.Fatal("new file did not change the fingerprint")
 	}
 }
+
+func TestFromDir(t *testing.T) {
+	root := newRepo(t)
+	write(t, root, "a.txt", "a")
+	write(t, root, "sub/b.txt", "bb")
+	write(t, root, "caf\u00e9.txt", "c")
+	want, err := Build(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unsorted input with a duplicate, a directory and a vanished path.
+	got, err := FromDir(root, []string{"sub/b.txt", "caf\u00e9.txt", "a.txt", "a.txt", "sub", "gone.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("FromDir = %+v, want %+v", got, want)
+	}
+
+	t.Run("outside link", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Symlink("../elsewhere", filepath.Join(dir, "out")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("a.txt", filepath.Join(dir, "in")); err != nil {
+			t.Fatal(err)
+		}
+		m, err := FromDir(dir, []string{"out", "in"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(m.OutsideLinks, []string{"out"}) {
+			t.Fatalf("OutsideLinks = %q", m.OutsideLinks)
+		}
+	})
+
+	t.Run("nfd name", func(t *testing.T) {
+		if runtime.GOOS != "darwin" {
+			t.Skip("NFC/NFD names differ on disk only on macOS")
+		}
+		dir := t.TempDir()
+		write(t, dir, "cafe\u0301.txt", "x")
+		// macOS keeps the name as written; the NFC spelling is not on disk.
+		_, err := FromDir(dir, []string{"caf\u00e9.txt"})
+		if err == nil || !strings.Contains(err.Error(), "rename to NFC") {
+			t.Fatalf("err = %v, want NFC hint", err)
+		}
+	})
+}
+
+func TestBuildPaths(t *testing.T) {
+	t.Run("range only", func(t *testing.T) {
+		root := newRepo(t)
+		write(t, root, "keep/a.txt", "a")
+		write(t, root, "other/b.txt", "b")
+		write(t, root, "inner/f.txt", "f")
+		git(t, filepath.Join(root, "inner"), "init", "-q")
+		m, err := BuildPaths(root, []string{"keep"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := m.Paths(); !reflect.DeepEqual(got, []string{"keep/a.txt"}) {
+			t.Fatalf("paths = %q", got)
+		}
+		_, err = BuildPaths(root, []string{"inner"})
+		if err == nil || !strings.Contains(err.Error(), "nested git repository") {
+			t.Fatalf("err = %v, want nested repository error", err)
+		}
+	})
+
+	t.Run("nfd name", func(t *testing.T) {
+		if runtime.GOOS != "darwin" {
+			t.Skip("git precomposes names only on macOS")
+		}
+		root := newRepo(t)
+		git(t, root, "config", "core.precomposeunicode", "true")
+		write(t, root, "ok/a.txt", "a")
+		write(t, root, "bad/cafe\u0301.txt", "x")
+		if _, err := BuildPaths(root, []string{"ok"}); err != nil {
+			t.Fatalf("outside range: %v", err)
+		}
+		_, err := BuildPaths(root, []string{"bad"})
+		if err == nil || !strings.Contains(err.Error(), "rename to NFC") {
+			t.Fatalf("err = %v, want NFC hint", err)
+		}
+	})
+
+	t.Run("gitlink", func(t *testing.T) {
+		root := newRepo(t)
+		write(t, root, "a.txt", "a")
+		git(t, root, "update-index", "--add", "--cacheinfo",
+			"160000,0123456789abcdef0123456789abcdef01234567,sub")
+		if _, err := BuildPaths(root, []string{"a.txt"}); err != nil {
+			t.Fatalf("outside range: %v", err)
+		}
+		_, err := BuildPaths(root, []string{"sub"})
+		if err == nil || !strings.Contains(err.Error(), "submodule") {
+			t.Fatalf("err = %v, want submodule error", err)
+		}
+	})
+}
