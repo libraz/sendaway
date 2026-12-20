@@ -2,10 +2,12 @@ package cli
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/libraz/sendaway/internal/config"
+	"github.com/libraz/sendaway/internal/runlog"
 	"github.com/libraz/sendaway/internal/sshx"
 )
 
@@ -500,5 +503,147 @@ func TestSelectSlot(t *testing.T) {
 	}
 	if got := slotRoot("/p/app", 2); got != "/p/app.slot-2" {
 		t.Errorf("slotRoot 2 = %q", got)
+	}
+}
+
+// fakeRuns is a runSource over a fixed, newest-first list.
+type fakeRuns []runlog.Meta
+
+func (f fakeRuns) List() ([]runlog.Meta, error) { return f, nil }
+
+func (f fakeRuns) Get(id string) (runlog.Meta, error) {
+	if !regexp.MustCompile(`^r-[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$`).MatchString(id) {
+		return runlog.Meta{}, fmt.Errorf("invalid run id %q", id)
+	}
+	for _, m := range f {
+		if m.ID == id {
+			return m, nil
+		}
+	}
+	return runlog.Meta{}, fmt.Errorf("run %q not found", id)
+}
+
+func TestSelectRun(t *testing.T) {
+	const root = "/p/app"
+	const (
+		idA      = "r-20261220-100000-aaaa"
+		idB      = "r-20261220-100001-bbbb"
+		idC      = "r-20261220-100002-cccc"
+		idA2     = "r-20261220-100003-dddd"
+		idAbsent = "r-20261220-100009-eeee"
+	)
+	tests := []struct {
+		name      string
+		id        string // "", "A", "B", "C", "missing" or a literal id
+		records   string // empty, this-only, other-only, both, b-only, a2
+		matchSlot bool
+		slot      int
+		want      string // run name (A, B, ...) when no error
+		wantErr   string // substring of the error
+	}{
+		{"1", "A", "both", true, 0, "A", ""},
+		{"2", "", "empty", false, 0, "", "no runs recorded for this project"},
+		{"3", "B", "both", false, 2, "B", ""},
+		{"4", "B", "both", true, 0, "", "ran in slot 2, not slot 0"},
+		{"5", "A", "both", false, 2, "A", ""},
+		{"6", "", "this-only", true, 2, "A", ""},
+		{"7", "C", "both", true, 0, "", `belongs to "/p/other", not this project`},
+		{"8", "C", "both", false, 2, "", "belongs to"},
+		{"9", "", "other-only", true, 0, "", "no runs recorded for this project"},
+		{"10", "", "both", false, 2, "B", ""},
+		{"11", "", "other-only", false, 2, "", "no runs recorded for this project"},
+		{"12", "", "this-only", true, 0, "A", ""},
+		{"13", "", "this-only", false, 0, "B", ""},
+		{"14", "", "empty", true, 2, "", "no runs recorded for slot 2 of this project"},
+
+		{"malformed other-only F 2", "../x", "other-only", false, 2, "", `invalid run id "../x"`},
+		{"malformed both T 0", "../x", "both", true, 0, "", `invalid run id "../x"`},
+		{"malformed this-only F 2", "../x", "this-only", false, 2, "", `invalid run id "../x"`},
+		{"malformed empty F 0", "../x", "empty", false, 0, "", `invalid run id "../x"`},
+		{"missing this-only F 0", "missing", "this-only", false, 0, "", `run "r-20261220-100009-eeee" not found`},
+		{"missing empty F 0", "missing", "empty", false, 0, "", "not found"},
+		{"missing this-only T 2", "missing", "this-only", true, 2, "", "not found"},
+		{"missing other-only T 2", "missing", "other-only", true, 2, "", "not found"},
+		{"missing both T 2", "missing", "both", true, 2, "", "not found"},
+
+		{"15", "", "b-only", true, 0, "", "no runs recorded for the main copy of this project (latest run is in slot 2; set SENDAWAY_SLOT=2)"},
+		{"15 unset hint", "", "b-only", true, 2, "", "no runs recorded for slot 2 of this project (latest run is in slot 0; unset SENDAWAY_SLOT)"},
+		{"16", "A", "a2", true, 0, "", "is not the latest run of this copy"},
+		{"17", "A", "a2", false, 0, "A", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			other := 2
+			if tt.slot == 2 {
+				other = 0
+			}
+			if tt.name == "15 unset hint" {
+				other = 0
+			}
+			a := runlog.Meta{ID: idA, Root: root, Slot: tt.slot}
+			b := runlog.Meta{ID: idB, Root: root, Slot: other}
+			c := runlog.Meta{ID: idC, Root: "/p/other"}
+			a2 := runlog.Meta{ID: idA2, Root: root, Slot: tt.slot}
+			var runs fakeRuns
+			switch tt.records {
+			case "this-only":
+				runs = fakeRuns{b, a}
+			case "other-only":
+				runs = fakeRuns{c}
+			case "both":
+				runs = fakeRuns{c, b, a}
+			case "b-only":
+				runs = fakeRuns{b}
+			case "a2":
+				runs = fakeRuns{a2, a}
+			}
+			id := map[string]string{"": "", "A": idA, "B": idB, "C": idC, "missing": idAbsent}[tt.id]
+			if id == "" && tt.id != "" {
+				id = tt.id
+			}
+			got, err := selectRun(runs, id, root, tt.slot, tt.matchSlot)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("selectRun error = %v; want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("selectRun: %v", err)
+			}
+			want := map[string]string{"A": idA, "B": idB}[tt.want]
+			if got.ID != want {
+				t.Errorf("selectRun = %s; want %s (%s)", got.ID, want, tt.want)
+			}
+		})
+	}
+}
+
+func TestSplitRunFlag(t *testing.T) {
+	tests := []struct {
+		args []string
+		id   string
+		rest []string
+		err  string
+	}{
+		{nil, "", nil, ""},
+		{[]string{"a", "b"}, "", []string{"a", "b"}, ""},
+		{[]string{"--run"}, "", nil, "usage error: --run needs a run id"},
+		{[]string{"--run", "r-1"}, "r-1", []string{}, ""},
+		{[]string{"--run", "r-1", "a", "b"}, "r-1", []string{"a", "b"}, ""},
+		{[]string{"--run", "--help"}, "--help", []string{}, ""},
+		{[]string{"--run", ""}, "", []string{}, ""},
+		{[]string{"a", "--run", "r-1"}, "", []string{"a", "--run", "r-1"}, ""},
+		{[]string{"--run=r-1", "a"}, "", []string{"--run=r-1", "a"}, ""},
+	}
+	for _, tt := range tests {
+		id, rest, err := splitRunFlag(tt.args)
+		var msg string
+		if err != nil {
+			msg = err.Error()
+		}
+		if id != tt.id || msg != tt.err || !slices.Equal(rest, tt.rest) {
+			t.Errorf("splitRunFlag(%q) = %q, %q, %q; want %q, %q, %q", tt.args, id, rest, msg, tt.id, tt.rest, tt.err)
+		}
 	}
 }

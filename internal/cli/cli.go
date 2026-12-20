@@ -31,19 +31,19 @@ const helpText = `sendaway runs matched build and test commands on a remote Linu
 Usage: sendaway <command> [arguments]
 
 Commands:
-  init                     write a .sendaway.yml for the project in the current directory
-  install-shims [names...] link PATH shims and print the PATH line to add
-  doctor                   check shims, rsync, the control directory and each remote host
-  which <cmd...>           show where a command would run, the host and the forwarded variables
-  run <cmd...>             run a command on the remote host, ignoring the rules
-  local <cmd...>           run a command locally, ignoring the rules
-  fetch <path...>          copy root-relative paths from the host into the latest run
-  runs                     list recorded runs
-  last                     summarize the latest run
-  shell                    open a login shell in the project directory on the host
-  forget                   remove the project's copy and state from the host
-  version                  print the version and protocol
-  help                     print this text
+  init                          write a .sendaway.yml for the project in the current directory
+  install-shims [names...]      link PATH shims and print the PATH line to add
+  doctor                        check shims, rsync, the control directory and each remote host
+  which <cmd...>                show where a command would run, the host and the forwarded variables
+  run <cmd...>                  run a command on the remote host, ignoring the rules
+  local <cmd...>                run a command locally, ignoring the rules
+  fetch [--run <id>] <path...>  copy root-relative paths from the host into a run of this copy
+  runs                          list recorded runs
+  last [--run <id>]             summarize the latest run of this project, or the given run
+  shell                         open a login shell in the project directory on the host
+  forget                        remove the project's copy and state from the host
+  version                       print the version and protocol
+  help                          print this text
 `
 
 // Main runs the process for args (os.Args) and returns its exit code. Shim
@@ -89,9 +89,9 @@ func command(args []string, stdout, stderr *os.File) int {
 	case "shell":
 		err = shellCmd(rest)
 	case "runs":
-		err = runsCmd(stdout, rest, false)
+		err = runsCmd(stdout, rest)
 	case "last":
-		err = runsCmd(stdout, rest, true)
+		err = lastCmd(stdout, rest)
 	case "remote-exec":
 		err = remoteExec()
 	default:

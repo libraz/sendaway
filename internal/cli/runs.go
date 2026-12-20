@@ -1,18 +1,22 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/libraz/sendaway/internal/manifest"
 	"github.com/libraz/sendaway/internal/runlog"
+	"github.com/libraz/sendaway/internal/shim"
 )
 
 const treeChangedNote = "(tree changed since this run)"
 
-func runsCmd(out io.Writer, args []string, latestOnly bool) error {
+func runsCmd(out io.Writer, args []string) error {
 	if len(args) > 0 {
 		return usage("this command takes no arguments")
 	}
@@ -20,21 +24,127 @@ func runsCmd(out io.Writer, args []string, latestOnly bool) error {
 	if err != nil {
 		return err
 	}
-	store := runlog.Open(state, nil)
-	if latestOnly {
-		m, err := store.Latest()
-		if err != nil {
-			return err
-		}
-		writeLast(out, store, m, currentFingerprint)
-		return nil
-	}
-	ms, err := store.List()
+	ms, err := runlog.Open(state, nil).List()
 	if err != nil {
 		return err
 	}
 	writeRuns(out, ms, currentFingerprint)
 	return nil
+}
+
+// lastCmd summarizes the run given by --run, else the latest run of the
+// project above the current directory, else the latest run on the machine.
+func lastCmd(out io.Writer, args []string) error {
+	id, rest, err := splitRunFlag(args)
+	if err != nil {
+		return err
+	}
+	if len(rest) > 0 {
+		return usage("this command takes no arguments")
+	}
+	state, err := stateDir()
+	if err != nil {
+		return err
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	store := runlog.Open(state, nil)
+	var m runlog.Meta
+	switch file, ok := shim.FindConfig(cwd); {
+	case ok:
+		m, err = selectRun(store, id, filepath.Dir(file), 0, false)
+	case id != "":
+		m, err = store.Get(id)
+	default:
+		m, err = store.Latest()
+	}
+	if err != nil {
+		return err
+	}
+	writeLast(out, store, m, currentFingerprint)
+	return nil
+}
+
+// runSource is the part of runlog.Store that selectRun reads.
+type runSource interface {
+	List() ([]runlog.Meta, error)
+	Get(id string) (runlog.Meta, error)
+}
+
+// splitRunFlag takes a leading "--run <id>" off args.
+func splitRunFlag(args []string) (id string, rest []string, err error) {
+	if len(args) == 0 || args[0] != "--run" {
+		return "", args, nil
+	}
+	if len(args) < 2 {
+		return "", nil, usage("--run needs a run id")
+	}
+	return args[1], args[2:], nil
+}
+
+// selectRun picks the recorded run of the project at root: the run named by
+// id, else the newest one. With matchSlot the run must also belong to the
+// given slot's copy, the one fetch takes its content from.
+func selectRun(runs runSource, id, root string, slot int, matchSlot bool) (runlog.Meta, error) {
+	ms, err := runs.List()
+	if err != nil {
+		return runlog.Meta{}, err
+	}
+	match := func(m runlog.Meta) bool { return m.Root == root && (!matchSlot || m.Slot == slot) }
+	if id != "" {
+		m, err := runs.Get(id)
+		if err != nil {
+			return runlog.Meta{}, err
+		}
+		if m.Root != root {
+			return runlog.Meta{}, fmt.Errorf("run %q belongs to %q, not this project", id, m.Root)
+		}
+		if matchSlot && m.Slot != slot {
+			return runlog.Meta{}, fmt.Errorf("run %q ran in slot %d, not slot %d", id, m.Slot, slot)
+		}
+		if matchSlot {
+			for _, n := range ms {
+				if match(n) {
+					if n.ID != m.ID {
+						return runlog.Meta{}, fmt.Errorf("run %q is not the latest run of this copy; the host copy has changed since", id)
+					}
+					break
+				}
+			}
+		}
+		return m, nil
+	}
+	for _, m := range ms {
+		if match(m) {
+			return m, nil
+		}
+	}
+	if matchSlot {
+		for _, m := range ms {
+			if m.Root != root {
+				continue
+			}
+			hint := fmt.Sprintf("set %s=%d", slotEnv, m.Slot)
+			if m.Slot == 0 {
+				hint = "unset " + slotEnv
+			}
+			return runlog.Meta{}, fmt.Errorf("no runs recorded for %s of this project (latest run is in slot %d; %s)", copyName(slot), m.Slot, hint)
+		}
+		if slot != 0 {
+			return runlog.Meta{}, fmt.Errorf("no runs recorded for slot %d of this project", slot)
+		}
+	}
+	return runlog.Meta{}, errors.New("no runs recorded for this project")
+}
+
+// copyName names the copy of slot n in messages.
+func copyName(n int) string {
+	if n == 0 {
+		return "the main copy"
+	}
+	return fmt.Sprintf("slot %d", n)
 }
 
 // currentFingerprint computes the fingerprint of the tree at root now; ok is

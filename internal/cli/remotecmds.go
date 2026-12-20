@@ -39,7 +39,11 @@ func localCmd(argv []string) int {
 	return execMarked(argv, false)
 }
 
-func fetchCmd(paths []string, stderr *os.File) int {
+func fetchCmd(args []string, stderr *os.File) int {
+	id, paths, err := splitRunFlag(args)
+	if err != nil {
+		return fail(stderr, err)
+	}
 	if len(paths) == 0 {
 		return fail(stderr, usage("fetch needs at least one path"))
 	}
@@ -52,7 +56,7 @@ func fetchCmd(paths []string, stderr *os.File) int {
 		return fail(stderr, err)
 	}
 	store := runlog.Open(t.state, nil)
-	m, err := store.Latest()
+	m, err := selectRun(store, id, proj.root, t.slot, true)
 	if err != nil {
 		return fail(stderr, err)
 	}
