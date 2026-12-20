@@ -52,12 +52,29 @@ type Session struct {
 	Wait func() (code int, err error)
 }
 
+// PushSpec describes what a push sends where.
+type PushSpec struct {
+	// Tree holds the files sent to Dest: the root, or the export tree.
+	Tree string
+	// Repo is the repository whose .git is sent.
+	Repo string
+	// GitOverride is a directory whose HEAD and index replace .git/HEAD and
+	// .git/index; empty in a normal run.
+	GitOverride string
+	Dest        string
+	// Excludes are literal root-relative paths (anchored with a leading slash,
+	// directories with a trailing slash); their rsync metacharacters are escaped here.
+	Excludes []string
+}
+
 // PushResult describes a completed push.
 type PushResult struct {
 	// Transferred holds the names rsync reported for the working-tree transfer.
 	Transferred []string
-	// Vanished is true if either rsync exited 24.
-	Vanished bool
+	// VanishedTree is true if the tree or .git override rsync exited 24.
+	VanishedTree bool
+	// VanishedGit is true if the .git rsync exited 24.
+	VanishedGit bool
 }
 
 // SSHArgs returns the ssh arguments (options then host) without the program name.
@@ -124,16 +141,16 @@ func (c *Client) Open(ctx context.Context) (*Session, error) {
 	}, nil
 }
 
-// Push syncs the working tree and .git of root to dest on the host, in two
-// concurrent rsyncs. excludes are literal root-relative paths (anchored with a leading
-// slash, directories with a trailing slash); their rsync metacharacters are escaped here.
-func (c *Client) Push(ctx context.Context, root, dest string, excludes []string) (PushResult, error) {
+// Push syncs spec.Tree and the .git of spec.Repo to spec.Dest on the host, in
+// two concurrent rsyncs. With a GitOverride, a third rsync sends its HEAD and
+// index once the .git rsync has succeeded.
+func (c *Client) Push(ctx context.Context, spec PushSpec) (PushResult, error) {
 	shell, err := c.rsyncShell()
 	if err != nil {
 		return PushResult{}, err
 	}
 	var list bytes.Buffer
-	for _, e := range excludes {
+	for _, e := range spec.Excludes {
 		list.WriteString(EscapeExclude(e))
 		list.WriteByte(0)
 	}
@@ -147,8 +164,7 @@ func (c *Client) Push(ctx context.Context, root, dest string, excludes []string)
 		firstErr error
 		res      PushResult
 	)
-	run := func(name string, args []string, stdin []byte, body bool) {
-		defer wg.Done()
+	run := func(name string, args []string, stdin []byte, vanished *bool, body bool) bool {
 		code, out, errOut, err := runRsync(ctx, args, stdin)
 		mu.Lock()
 		defer mu.Unlock()
@@ -156,7 +172,7 @@ func (c *Client) Push(ctx context.Context, root, dest string, excludes []string)
 		case err != nil:
 			err = fmt.Errorf("rsync %s: %w", name, err)
 		case code == exitVanished:
-			res.Vanished = true
+			*vanished = true
 		case code != 0:
 			err = fmt.Errorf("rsync %s exited %d: %s", name, code, strings.TrimSpace(errOut))
 		}
@@ -165,7 +181,7 @@ func (c *Client) Push(ctx context.Context, root, dest string, excludes []string)
 				firstErr = err
 				cancel()
 			}
-			return
+			return false
 		}
 		if body {
 			for l := range strings.SplitSeq(out, "\n") {
@@ -174,10 +190,17 @@ func (c *Client) Push(ctx context.Context, root, dest string, excludes []string)
 				}
 			}
 		}
+		return true
 	}
-	wg.Add(2)
-	go run("tree", bodyPushArgs(shell, c.Host, root, dest), list.Bytes(), true)
-	go run(".git", gitPushArgs(shell, c.Host, root, dest), nil, false)
+	override := spec.GitOverride != ""
+	wg.Go(func() {
+		run("tree", bodyPushArgs(shell, c.Host, spec.Tree, spec.Dest), list.Bytes(), &res.VanishedTree, true)
+	})
+	wg.Go(func() {
+		if run(".git", gitPushArgs(shell, c.Host, spec.Repo, spec.Dest, override), nil, &res.VanishedGit, false) && override {
+			run(".git override", overridePushArgs(shell, c.Host, spec.GitOverride, spec.Dest), nil, &res.VanishedTree, false)
+		}
+	})
 	wg.Wait()
 	if firstErr != nil {
 		return PushResult{}, firstErr
@@ -243,13 +266,30 @@ func bodyPushArgs(shell, host, root, dest string) []string {
 	}
 }
 
-func gitPushArgs(shell, host, root, dest string) []string {
-	return []string{
+// gitPushArgs sends root's .git. With override, the host's HEAD and index are
+// left to the override rsync; --delete does not remove excluded paths.
+func gitPushArgs(shell, host, root, dest string, override bool) []string {
+	args := []string{
 		"-rlpt", "-s", "--delete",
 		"--exclude=/config", "--exclude=/FETCH_HEAD", "--exclude=/hooks/", "--exclude=/logs/",
 		"--exclude=*.lock", "--exclude=/objects/tmp_*",
+	}
+	if override {
+		args = append(args, "--exclude=/HEAD", "--exclude=/index")
+	}
+	return append(args,
 		"-e", shell, rsyncPath(dest),
-		root + "/.git/", host + ":" + dest + "/.git/",
+		root+"/.git/", host+":"+dest+"/.git/",
+	)
+}
+
+// overridePushArgs sends only the HEAD and index files of dir, so neither
+// the directory's mode nor a leftover index.lock reaches the host's .git.
+func overridePushArgs(shell, host, dir, dest string) []string {
+	return []string{
+		"-lpt", "-s",
+		"-e", shell, "--rsync-path=mkdir -p " + ShellQuote(dest) + "/.git && rsync",
+		dir + "/HEAD", dir + "/index", host + ":" + dest + "/.git/",
 	}
 }
 

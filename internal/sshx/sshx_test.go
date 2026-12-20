@@ -85,16 +85,44 @@ func TestSSHArgs(t *testing.T) {
 	if slot[len(slot)-2] != "/r/" || slot[len(slot)-1] != "h:/r.slot-1/" || !contains(slot, `--rsync-path=mkdir -p '/r.slot-1' && rsync`) {
 		t.Errorf("body args to another destination: %q", slot)
 	}
-	if g := gitPushArgs("SHELL", "h", "/r", "/r.slot-1"); g[len(g)-2] != "/r/.git/" || g[len(g)-1] != "h:/r.slot-1/.git/" {
+	if g := gitPushArgs("SHELL", "h", "/r", "/r.slot-1", false); g[len(g)-2] != "/r/.git/" || g[len(g)-1] != "h:/r.slot-1/.git/" {
 		t.Errorf("git args to another destination: %q", g)
 	}
-	git := gitPushArgs("SHELL", "h", "/r", "/r")
+	git := gitPushArgs("SHELL", "h", "/r", "/r", false)
 	if git[len(git)-2] != "/r/.git/" || git[len(git)-1] != "h:/r/.git/" || !contains(git, "--delete") || !contains(git, "--exclude=/objects/tmp_*") {
 		t.Errorf("git args: %q", git)
 	}
 	pull := pullArgs("SHELL", "h", "/r", "/d")
 	if !contains(pull, "--safe-links") || !contains(pull, "--files-from=-") || pull[len(pull)-2] != "h:/r/" || pull[len(pull)-1] != "/d/" {
 		t.Errorf("pull args: %q", pull)
+	}
+}
+
+func TestPushArgsGitOverride(t *testing.T) {
+	plain := gitPushArgs("SHELL", "h", "/r", "/r.slot-1", false)
+	if contains(plain, "--exclude=/HEAD") || contains(plain, "--exclude=/index") {
+		t.Errorf("a normal run must send HEAD and index with .git: %q", plain)
+	}
+	got := gitPushArgs("SHELL", "h", "/r", "/r.slot-1", true)
+	want := []string{
+		"-rlpt", "-s", "--delete",
+		"--exclude=/config", "--exclude=/FETCH_HEAD", "--exclude=/hooks/", "--exclude=/logs/",
+		"--exclude=*.lock", "--exclude=/objects/tmp_*", "--exclude=/HEAD", "--exclude=/index",
+		"-e", "SHELL", `--rsync-path=mkdir -p '/r.slot-1' && rsync`,
+		"/r/.git/", "h:/r.slot-1/.git/",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf(".git args with an override:\n got %q\nwant %q", got, want)
+	}
+
+	third := overridePushArgs("SHELL", "h", "/s/exports/k/git", "/Users/me/it's")
+	wantThird := []string{
+		"-lpt", "-s",
+		"-e", "SHELL", `--rsync-path=mkdir -p '/Users/me/it'"'"'s'/.git && rsync`,
+		"/s/exports/k/git/HEAD", "/s/exports/k/git/index", `h:/Users/me/it's/.git/`,
+	}
+	if !reflect.DeepEqual(third, wantThird) {
+		t.Errorf("override args:\n got %q\nwant %q", third, wantThird)
 	}
 }
 
