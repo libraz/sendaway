@@ -2,6 +2,8 @@ package remote
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -351,8 +353,8 @@ func TestFormatAge(t *testing.T) {
 		{72 * time.Hour, "3d"},
 	}
 	for _, tc := range cases {
-		if got := formatAge(tc.d); got != tc.want {
-			t.Errorf("formatAge(%v) = %q, want %q", tc.d, got, tc.want)
+		if got := FormatAge(tc.d); got != tc.want {
+			t.Errorf("FormatAge(%v) = %q, want %q", tc.d, got, tc.want)
 		}
 	}
 }
@@ -501,5 +503,47 @@ func TestUsageWalk(t *testing.T) {
 	}
 	if _, err := usageWalk(filepath.Join(root, "missing")); err == nil {
 		t.Error("a missing root must fail")
+	}
+}
+
+func TestCopiesOnUsesProbe(t *testing.T) {
+	e := newSpaceEnv(t)
+	e.srv.diskUsage = func(string) (uint64, error) { return gib, nil }
+	now := time.Now()
+	busy, idle, bare := e.path("busy"), e.path("idle"), e.path("bare")
+	busyDir := e.addCopy(busy, busy, now.Add(-time.Hour))
+	idleDir := e.addCopy(idle, idle, now.Add(-2*time.Hour))
+	bareDir := e.addCopy(bare, bare, now.Add(-3*time.Hour))
+
+	const busyHolder, prevHolder = `{"run":"r-busy"}`, `{"run":"r-prev"}`
+	l, err := lock.Acquire(context.Background(), filepath.Join(busyDir, lockFile), []byte(busyHolder), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Release() }()
+	prev, err := lock.Acquire(context.Background(), filepath.Join(idleDir, lockFile), []byte(prevHolder), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = prev.Release()
+
+	dev, err := deviceOf(e.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inUse := map[string]bool{}
+	for _, c := range e.ss.copiesOn(e.curDir, dev) {
+		inUse[c.root] = c.inUse
+	}
+	if want := map[string]bool{busy: true, idle: false, bare: false}; !maps.Equal(inUse, want) {
+		t.Fatalf("in use = %v, want %v", inUse, want)
+	}
+	for dir, want := range map[string]string{busyDir: busyHolder, idleDir: prevHolder} {
+		if b, err := os.ReadFile(filepath.Join(dir, lockFile)); err != nil || string(b) != want {
+			t.Errorf("holder in %s = %q, %v; want %q unchanged", dir, b, err, want)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(bareDir, lockFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("probing created a lock file: %v", err)
 	}
 }

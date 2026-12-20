@@ -3,13 +3,17 @@ package remote
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -35,15 +39,29 @@ const (
 // passEnv are the variables the child inherits from remote-exec itself.
 var passEnv = []string{"HOME", "USER", "LOGNAME", "SHELL", "PATH"}
 
+const (
+	// ownEnvPrefix marks sendaway's own variables, which only the host sets.
+	ownEnvPrefix = "SENDAWAY_"
+	// statusEnv names the per-run status file in the child environment.
+	statusEnv = "SENDAWAY_STATUS"
+	// statusDir in a repository state directory holds the status files, one
+	// per run id, written by the command itself.
+	statusDir = "status"
+)
+
 // runRequest performs the exec op from deletions to the collection list.
 func (ss *session) runRequest(req *proto.Request, dir string) (proto.Exit, error) {
-	if err := ss.applyDeletions(req.Root, dir, req.Manifest); err != nil {
+	req.Env = dropOwnVars(req.Env)
+	status := ss.resetStatus(dir, req.Run)
+	defer ss.resetStatus(dir, "")
+	hadManifest, err := ss.applyDeletions(req.Root, dir, req.Manifest)
+	if err != nil {
 		return proto.Exit{}, err
 	}
 	kept := ss.mtimeRestore(req.Root, dir, req.Manifest)
 	pre := stampFiles(req.Root, req.Manifest)
 	// Also runs when the push fails or the session aborts before pushed.
-	adjust := sync.OnceFunc(func() { ss.mtimeAdjust(req.Root, dir, req.Manifest, pre, kept) })
+	adjust := sync.OnceFunc(func() { ss.mtimeAdjust(req.Root, dir, req.Manifest, pre, kept, hadManifest) })
 	defer adjust()
 	ss.send(proto.TypeReady, nil)
 	select {
@@ -58,15 +76,17 @@ func (ss *session) runRequest(req *proto.Request, dir string) (proto.Exit, error
 	if err := writeGitConfig(req.Root); err != nil {
 		return proto.Exit{}, err
 	}
-	if err := ss.prepare(req, dir); err != nil {
+	if err := ss.prepare(req, dir, status); err != nil {
 		return proto.Exit{}, err
 	}
+	// A line left by prepare must not stand for the command.
+	status = ss.resetStatus(dir, req.Run)
 
 	before := stampFiles(req.Root, req.Manifest)
 	if err := os.MkdirAll(req.Cwd, 0o755); err != nil {
 		return proto.Exit{}, err
 	}
-	state, err := ss.runChild(req)
+	state, err := ss.runChild(req, status)
 	if err != nil {
 		return proto.Exit{}, err
 	}
@@ -108,9 +128,10 @@ func launchArgv(env map[string]string, argv []string) []string {
 }
 
 // childEnv builds the child environment from scratch: a few variables of
-// remote-exec itself, the forwarded ones, and the passthrough marker.
-func childEnv(fwd map[string]string) []string {
-	env := make([]string, 0, len(passEnv)+len(fwd)+1)
+// remote-exec itself, the forwarded ones, the passthrough marker and, when
+// status is not empty, the status file path.
+func childEnv(fwd map[string]string, status string) []string {
+	env := make([]string, 0, len(passEnv)+len(fwd)+2)
 	for _, k := range passEnv {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
@@ -119,11 +140,63 @@ func childEnv(fwd map[string]string) []string {
 	for _, k := range slices.Sorted(maps.Keys(fwd)) {
 		env = append(env, k+"="+fwd[k])
 	}
-	return append(env, shim.PassthroughEnv+"=1")
+	env = append(env, shim.PassthroughEnv+"=1")
+	if status != "" {
+		env = append(env, statusEnv+"="+status)
+	}
+	return env
+}
+
+// dropOwnVars returns env without sendaway's own variables, which an older
+// client may still forward.
+func dropOwnVars(env map[string]string) map[string]string {
+	out := maps.Clone(env)
+	maps.DeleteFunc(out, func(k, _ string) bool { return strings.HasPrefix(k, ownEnvPrefix) })
+	return out
+}
+
+// resetStatus empties the status directory and returns the status file path
+// for run, or "" when run is empty or the directory could not be made.
+// Failures are noted and the run goes on.
+func (ss *session) resetStatus(dir, run string) string {
+	ok, err := clearStatus(filepath.Join(dir, statusDir))
+	if err != nil {
+		ss.note("cannot clear status directory: " + err.Error())
+	}
+	if !ok || run == "" {
+		return ""
+	}
+	return filepath.Join(dir, statusDir, run)
+}
+
+// clearStatus removes the entries of the directory sd, first replacing sd
+// itself when it is not a real directory; a symlink is removed, not followed.
+// It reports whether sd exists as a directory afterwards.
+func clearStatus(sd string) (bool, error) {
+	info, err := os.Lstat(sd)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return false, err
+	case !info.IsDir():
+		if err := os.Remove(sd); err != nil {
+			return false, err
+		}
+	default:
+		entries, err := os.ReadDir(sd)
+		for _, e := range entries {
+			err = cmp.Or(err, os.RemoveAll(filepath.Join(sd, e.Name())))
+		}
+		return true, err
+	}
+	if err := os.Mkdir(sd, 0o700); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // runChild runs the requested command, streaming its output as out/err frames.
-func (ss *session) runChild(req *proto.Request) (*os.ProcessState, error) {
+func (ss *session) runChild(req *proto.Request, status string) (*os.ProcessState, error) {
 	outR, outW, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -146,7 +219,7 @@ func (ss *session) runChild(req *proto.Request) (*os.ProcessState, error) {
 	if errR != nil {
 		wg.Go(func() { ss.pumpFrames(errR, proto.TypeErr) })
 	}
-	state, err := ss.runGroup(req.Cwd, launchArgv(req.Env, req.Argv), childEnv(req.Env), outW, errW, writers)
+	state, err := ss.runGroup(req.Cwd, launchArgv(req.Env, req.Argv), childEnv(req.Env, status), outW, errW, writers)
 	ss.drain(&wg, readers)
 	return state, err
 }

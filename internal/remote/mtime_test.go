@@ -37,7 +37,8 @@ func mtimeTestNoErrorNote(t *testing.T, got []frame) {
 }
 
 // TestMtimeBump shares one copy across subtests that depend on each other's
-// state, so they only run in order.
+// state, so they only run in order. first-sync uses a copy of its own, which
+// has no stored manifest.
 func TestMtimeBump(t *testing.T) {
 	f := newFixture(t)
 	t0 := time.Now().Add(-time.Hour).Truncate(time.Second)
@@ -162,22 +163,68 @@ func TestMtimeBump(t *testing.T) {
 		}
 	})
 
-	t.Run("new-path", func(t *testing.T) {
+	// pushNew runs with new.c added to the manifest, arriving with mtime t0,
+	// and checks it was raised past the push and the build output and recorded.
+	pushNew := func(t *testing.T) {
+		t.Helper()
 		req := f.request("true")
 		req.Manifest = slices.Concat(manifest, []string{"new.c"})
+		var pushEnd time.Time
 		e, got := f.runExec(t, req, func() {
+			if f.exists("new.c") {
+				t.Error("new.c exists before the push")
+			}
 			f.write(t, "new.c", "n")
 			mtimeTestSet(t, f, "new.c", t0)
+			pushEnd = time.Now()
 		})
 		if e.Error != "" || e.Code != 0 {
 			t.Fatalf("exit = %+v", e)
 		}
 		mtimeTestNoErrorNote(t, got)
-		if mt := mtimeTestGet(t, f, "new.c"); !mt.Equal(t0) {
-			t.Fatalf("new.c mtime %v, want %v", mt, t0)
+		mt := mtimeTestGet(t, f, "new.c")
+		if mt.Before(pushEnd) || !mt.After(mtimeTestGet(t, f, "build/obj.o")) {
+			t.Fatalf("new.c mtime %v, want at least %v", mt, pushEnd)
 		}
-		if _, ok := readMtimeState(f.repoDir(t)).Files["new.c"]; ok {
-			t.Fatal("new path recorded")
+		want := mtimeRecord{Size: 1, Local: t0.UnixNano(), Bumped: mt.UnixNano()}
+		if r := readMtimeState(f.repoDir(t)).Files["new.c"]; r != want {
+			t.Fatalf("new.c record %+v, want %+v", r, want)
+		}
+	}
+
+	t.Run("new-path", pushNew)
+
+	t.Run("reappearing", func(t *testing.T) {
+		req := f.request("true")
+		req.Manifest = manifest
+		e, _ := f.runExec(t, req, func() {
+			if f.exists("new.c") {
+				t.Error("new.c not deleted when it left the manifest")
+			}
+		})
+		if e.Error != "" || e.Code != 0 {
+			t.Fatalf("exit = %+v", e)
+		}
+		pushNew(t)
+	})
+
+	t.Run("first-sync", func(t *testing.T) {
+		g := newFixture(t)
+		req := g.request("true")
+		req.Manifest = []string{"a.c"}
+		e, got := g.runExec(t, req, func() {
+			g.write(t, "a.c", "a")
+			mtimeTestSet(t, g, "a.c", t0)
+		})
+		if e.Error != "" || e.Code != 0 {
+			t.Fatalf("exit = %+v", e)
+		}
+		mtimeTestNoErrorNote(t, got)
+		if mt := mtimeTestGet(t, g, "a.c"); !mt.Equal(t0) {
+			t.Fatalf("a.c mtime %v, want %v", mt, t0)
+		}
+		if _, ok := readMtimeState(g.repoDir(t)).Files["a.c"]; ok {
+			t.Fatal("path of a first sync recorded")
 		}
 	})
 }

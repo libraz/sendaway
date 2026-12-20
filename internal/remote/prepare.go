@@ -18,8 +18,9 @@ import (
 const prepareFile = "prepare.json"
 
 // prepare runs each rule whose when-files changed since its last success.
-// A failing rule is an error and keeps its previous hash.
-func (ss *session) prepare(req *proto.Request, dir string) error {
+// A failing rule is an error and keeps its previous hash. status is the status
+// file path for the child environment, or "".
+func (ss *session) prepare(req *proto.Request, dir, status string) error {
 	if len(req.Prepare) == 0 {
 		return nil
 	}
@@ -33,7 +34,7 @@ func (ss *session) prepare(req *proto.Request, dir string) error {
 		if hashes[key] == sum {
 			continue
 		}
-		if err := ss.runPrepare(req, r.Run); err != nil {
+		if err := ss.runPrepare(req, r.Run, status); err != nil {
 			return err
 		}
 		hashes[key] = sum
@@ -84,7 +85,7 @@ func fileHash(name string) ([]byte, error) {
 
 // runPrepare runs one prepare command in the root like the child, with its
 // merged output sent as notes.
-func (ss *session) runPrepare(req *proto.Request, run []string) error {
+func (ss *session) runPrepare(req *proto.Request, run []string, status string) error {
 	cmdline := strings.Join(run, " ")
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -92,7 +93,7 @@ func (ss *session) runPrepare(req *proto.Request, run []string) error {
 	}
 	var wg sync.WaitGroup
 	wg.Go(func() { ss.pumpNotes(r) })
-	state, err := ss.runGroup(req.Root, launchArgv(req.Env, run), childEnv(req.Env), w, w, []*os.File{w})
+	state, err := ss.runGroup(req.Root, launchArgv(req.Env, run), childEnv(req.Env, status), w, w, []*os.File{w})
 	ss.drain(&wg, []*os.File{r})
 	if err != nil {
 		if errors.Is(err, errAborted) {

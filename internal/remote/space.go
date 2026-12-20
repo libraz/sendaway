@@ -28,7 +28,7 @@ const maxRootFile = 4096
 // are only compared for equality.
 type devID any
 
-// candidate is another project copy on this host that may be evicted.
+// candidate is a project copy on this host, as named by its root record.
 type candidate struct {
 	dir  string // state directory
 	root string // project root recorded in dir
@@ -122,19 +122,26 @@ func (s *Server) readCandidate(dir string) (candidate, bool) {
 	return candidate{dir: dir, root: root, used: fi.ModTime()}, true
 }
 
-// candidates lists the evictable copies, least recently used first.
-func (s *Server) candidates(curDir, root string, rootDev devID) []candidate {
-	repos := filepath.Dir(curDir)
+// listCopies returns every copy with a valid root record in the state
+// directories under repos, whether or not its root still exists.
+func (s *Server) listCopies(repos string) []candidate {
 	entries, err := os.ReadDir(repos)
 	if err != nil {
 		return nil
 	}
 	var out []candidate
 	for _, e := range entries {
-		c, ok := s.readCandidate(filepath.Join(repos, e.Name()))
-		if !ok {
-			continue
+		if c, ok := s.readCandidate(filepath.Join(repos, e.Name())); ok {
+			out = append(out, c)
 		}
+	}
+	return out
+}
+
+// candidates lists the evictable copies, least recently used first.
+func (s *Server) candidates(curDir, root string, rootDev devID) []candidate {
+	var out []candidate
+	for _, c := range s.listCopies(filepath.Dir(curDir)) {
 		dev, err := deviceOf(nearestExisting(c.root))
 		if err != nil || !evictable(c, curDir, root, rootDev, dev) {
 			continue
@@ -147,8 +154,8 @@ func (s *Server) candidates(curDir, root string, rootDev devID) []candidate {
 	return out
 }
 
-// formatAge renders d in days from 24h, else hours, else minutes.
-func formatAge(d time.Duration) string {
+// FormatAge renders d in days from 24h, else hours, else minutes.
+func FormatAge(d time.Duration) string {
 	switch {
 	case d >= 24*time.Hour:
 		return fmt.Sprintf("%dd", int((d+12*time.Hour)/(24*time.Hour)))
@@ -192,7 +199,7 @@ func (ss *session) ensureSpace(req *proto.Request, dir string) error {
 			return nil
 		}
 		ss.note(fmt.Sprintf("freed %s (removed %s, last used %s ago)",
-			config.FormatSize(free-min(free, before)), c.root, formatAge(time.Since(c.used))))
+			config.FormatSize(free-min(free, before)), c.root, FormatAge(time.Since(c.used))))
 		if free >= minFree {
 			return nil
 		}
@@ -292,17 +299,8 @@ func usageWalk(root string) (uint64, error) {
 // exists, measured and sorted by size descending, then root ascending. A copy
 // whose root cannot be measured is left out.
 func (ss *session) copiesOn(curDir string, rootDev devID) []copiesEntry {
-	repos := filepath.Dir(curDir)
-	dirs, err := os.ReadDir(repos)
-	if err != nil {
-		return nil
-	}
 	var out []copiesEntry
-	for _, e := range dirs {
-		c, ok := ss.s.readCandidate(filepath.Join(repos, e.Name()))
-		if !ok {
-			continue
-		}
+	for _, c := range ss.s.listCopies(filepath.Dir(curDir)) {
 		if _, err := os.Lstat(c.root); err != nil {
 			continue
 		}
@@ -315,13 +313,8 @@ func (ss *session) copiesOn(curDir string, rootDev devID) []copiesEntry {
 		}
 		ent := copiesEntry{root: c.root, size: size, used: c.used, current: c.dir == curDir}
 		if !ent.current {
-			l, got, err := lock.TryAcquire(filepath.Join(c.dir, lockFile), newLockHolder("space probe"))
-			if err == nil && !got {
-				ent.inUse = true
-			}
-			if l != nil {
-				_ = l.Release()
-			}
+			held, _, err := lock.Probe(filepath.Join(c.dir, lockFile))
+			ent.inUse = err == nil && held
 		}
 		out = append(out, ent)
 	}
@@ -348,7 +341,7 @@ func (ss *session) noteCopies(curDir string, rootDev devID, probe string) {
 			flags += ", this copy"
 		}
 		ss.note(fmt.Sprintf("  %s  %s  (last used %s ago%s)",
-			config.FormatSize(c.size), c.root, formatAge(time.Since(c.used)), flags))
+			config.FormatSize(c.size), c.root, FormatAge(time.Since(c.used)), flags))
 	}
 	used, err := ss.s.usedBytes(probe)
 	if err != nil {
@@ -367,7 +360,7 @@ func (ss *session) noteCopies(curDir string, rootDev devID, probe string) {
 // evict removes a copy and its state unless its lock is held, and reports
 // whether it did. Failures are noted and leave the copy for the next run.
 func (ss *session) evict(c candidate) bool {
-	l, ok, err := lock.TryAcquire(filepath.Join(c.dir, lockFile), newLockHolder("evict"))
+	l, ok, err := lock.TryAcquire(filepath.Join(c.dir, lockFile), newLockHolder("", "evict"))
 	if err != nil {
 		ss.note(fmt.Sprintf("cannot lock %s: %v", c.root, err))
 		return false

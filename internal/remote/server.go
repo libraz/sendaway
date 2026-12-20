@@ -89,6 +89,9 @@ type Server struct {
 	// usedSpace measures the bytes in use on the filesystem holding a path;
 	// nil means statfs(2). Tests replace it.
 	usedSpace func(path string) (uint64, error)
+	// loadavgFile is read for the load average in a ps report; empty means
+	// /proc/loadavg. Tests replace it.
+	loadavgFile string
 }
 
 func (s *Server) pingTimeout() time.Duration { return orDefault(s.PingTimeout, DefaultPingTimeout) }
@@ -102,8 +105,8 @@ func orDefault(d, def time.Duration) time.Duration {
 	return def
 }
 
-// repoDir returns the state directory for a repository root.
-func (s *Server) repoDir(root string) (string, error) {
+// reposDir returns the directory holding one state directory per repository.
+func (s *Server) reposDir() (string, error) {
 	base := s.StateDir
 	if base == "" {
 		var err error
@@ -111,8 +114,17 @@ func (s *Server) repoDir(root string) (string, error) {
 			return "", err
 		}
 	}
+	return filepath.Join(base, "repos"), nil
+}
+
+// repoDir returns the state directory for a repository root.
+func (s *Server) repoDir(root string) (string, error) {
+	repos, err := s.reposDir()
+	if err != nil {
+		return "", err
+	}
 	sum := sha256.Sum256([]byte(root))
-	return filepath.Join(base, "repos", hex.EncodeToString(sum[:])[:16]), nil
+	return filepath.Join(repos, hex.EncodeToString(sum[:])[:16]), nil
 }
 
 // Serve runs one session: it writes frames to out (fd 1 in production) and
@@ -340,27 +352,40 @@ func (ss *session) watchdog() {
 	}
 }
 
-// lockHolder is the remote lock record. It never carries argv or environment.
+// lockHolder is the remote lock record. Label is the request's label or the
+// name of a non-exec operation; the rest of argv and the environment are
+// never recorded.
 type lockHolder struct {
 	Run           string `json:"run"`
 	StartedUnixMs int64  `json:"started_unix_ms"`
 	PID           int    `json:"pid"`
+	Label         string `json:"label"`
 }
 
 // newLockHolder is the lock record for a run started now by this process.
-func newLockHolder(run string) []byte {
-	b, _ := json.Marshal(lockHolder{Run: run, StartedUnixMs: time.Now().UnixMilli(), PID: os.Getpid()})
+func newLockHolder(run, label string) []byte {
+	b, _ := json.Marshal(lockHolder{Run: run, StartedUnixMs: time.Now().UnixMilli(), PID: os.Getpid(), Label: label})
 	return b
 }
 
 func (ss *session) lockWait(cur []byte) {
+	ss.note(waitNote(cur, time.Now()))
+}
+
+// waitNote describes the holder record cur of a lock being waited for.
+func waitNote(cur []byte, now time.Time) string {
 	var h lockHolder
-	if json.Unmarshal(cur, &h) != nil || h.Run == "" {
-		ss.note("waiting for remote lock (held by unknown)")
-		return
+	if json.Unmarshal(cur, &h) != nil || h.Run == "" && h.Label == "" {
+		return "waiting for remote lock (held by unknown)"
 	}
-	held := time.Since(time.UnixMilli(h.StartedUnixMs)).Round(time.Second)
-	ss.note(fmt.Sprintf("waiting for remote lock (held by run %s, %s)", h.Run, held))
+	held := now.Sub(time.UnixMilli(h.StartedUnixMs)).Round(time.Second)
+	switch {
+	case h.Run == "":
+		return fmt.Sprintf("waiting for remote lock (held by %s, %s)", h.Label, held)
+	case h.Label == "":
+		return fmt.Sprintf("waiting for remote lock (held by run %s, %s)", h.Run, held)
+	}
+	return fmt.Sprintf("waiting for remote lock (held by run %s, %s, %s)", h.Run, h.Label, held)
 }
 
 func errExit(err error) proto.Exit { return proto.Exit{Error: err.Error()} }
@@ -374,6 +399,14 @@ func (ss *session) handle(req *proto.Request) (proto.Exit, *lock.Lock) {
 	if err := checkRequest(req); err != nil {
 		return errExit(err), nil
 	}
+	if req.Op == proto.OpPs {
+		rep, err := ss.s.psReport()
+		if err != nil {
+			return errExit(fmt.Errorf("state dir: %w", err)), nil
+		}
+		ss.sendJSON(proto.TypeInfo, rep)
+		return proto.Exit{}, nil
+	}
 	dir, err := ss.s.repoDir(req.Root)
 	if err == nil {
 		err = os.MkdirAll(dir, 0o700)
@@ -383,7 +416,11 @@ func (ss *session) handle(req *proto.Request) (proto.Exit, *lock.Lock) {
 	}
 	// Measured before the lock: a wait for another run is not clock skew.
 	skew := time.Since(time.UnixMilli(req.SentUnixMs)).Round(100 * time.Millisecond)
-	l, err := lock.Acquire(ss.ctx, filepath.Join(dir, lockFile), newLockHolder(req.Run), ss.lockWait)
+	run, label := req.Run, req.Label
+	if req.Op != proto.OpExec {
+		run, label = "", req.Op
+	}
+	l, err := lock.Acquire(ss.ctx, filepath.Join(dir, lockFile), newLockHolder(run, label), ss.lockWait)
 	if err != nil {
 		return errExit(fmt.Errorf("remote lock: %w", err)), nil
 	}
@@ -430,6 +467,9 @@ func (ss *session) handle(req *proto.Request) (proto.Exit, *lock.Lock) {
 func checkRequest(req *proto.Request) error {
 	if err := req.Validate(); err != nil {
 		return err
+	}
+	if req.Op == proto.OpPs {
+		return nil
 	}
 	if !cleanRoot(req.Root) {
 		return fmt.Errorf("root %q must be a clean absolute path below /", req.Root)

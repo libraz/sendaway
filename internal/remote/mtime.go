@@ -117,25 +117,33 @@ func (ss *session) mtimeRestore(root, dir string, manifest []string) map[string]
 
 // mtimeAdjust raises the regular files the push replaced to now when their
 // mtime is older, and puts kept files the push left alone back to their
-// raised mtime. Paths absent before the push are left as they arrived.
-func (ss *session) mtimeAdjust(root, dir string, manifest []string, pre map[string]stamp, kept map[string]mtimeRecord) {
+// raised mtime. With a previous manifest, a file absent before the push counts
+// as replaced, so a reappearing path is newer than stale build outputs; on a
+// first sync such files keep the mtime they arrived with.
+func (ss *session) mtimeAdjust(root, dir string, manifest []string, pre map[string]stamp, kept map[string]mtimeRecord, hadManifest bool) {
 	now := time.Now()
 	post := stampFiles(root, manifest)
 	files := make(map[string]mtimeRecord)
 	for _, p := range manifest {
-		a, okA := pre[p]
 		b, okB := post[p]
-		if !okA || !okB || !a.mode.IsRegular() || !b.mode.IsRegular() {
+		if !okB || !b.mode.IsRegular() {
 			continue
 		}
-		if a.size != b.size || !a.mtime.Equal(b.mtime) {
-			if b.mtime.Before(now) {
-				files[p] = mtimeRecord{Size: b.size, Local: b.mtime.UnixNano(), Bumped: now.UnixNano()}
+		switch a, okA := pre[p]; {
+		case !okA:
+			if !hadManifest {
+				continue
+			}
+		case !a.mode.IsRegular():
+			continue
+		case a.size == b.size && a.mtime.Equal(b.mtime):
+			if r, ok := kept[p]; ok {
+				files[p] = r
 			}
 			continue
 		}
-		if r, ok := kept[p]; ok {
-			files[p] = r
+		if b.mtime.Before(now) {
+			files[p] = mtimeRecord{Size: b.size, Local: b.mtime.UnixNano(), Bumped: now.UnixNano()}
 		}
 	}
 

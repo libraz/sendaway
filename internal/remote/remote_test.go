@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -753,4 +755,252 @@ func TestForgetOp(t *testing.T) {
 			t.Fatalf("%s survived forget: %v", p, err)
 		}
 	}
+}
+
+// readHolder decodes the lock record left in the state directory dir.
+func readHolder(t *testing.T, dir string) lockHolder {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, lockFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h lockHolder
+	if err := json.Unmarshal(b, &h); err != nil {
+		t.Fatalf("holder %q: %v", b, err)
+	}
+	return h
+}
+
+// unremovable puts a read-only directory with a file under root, so removing
+// root fails.
+func unremovable(t *testing.T, root string) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not stop root")
+	}
+	ro := filepath.Join(root, "ro")
+	if err := os.MkdirAll(ro, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ro, "f"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ro, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ro, 0o700) })
+}
+
+func TestHolderLabel(t *testing.T) {
+	t.Run("record", func(t *testing.T) {
+		before := time.Now().UnixMilli()
+		b := newLockHolder("r-1", "make test*")
+		var fields map[string]any
+		if err := json.Unmarshal(b, &fields); err != nil {
+			t.Fatal(err)
+		}
+		keys := slices.Sorted(maps.Keys(fields))
+		if want := []string{"label", "pid", "run", "started_unix_ms"}; !slices.Equal(keys, want) {
+			t.Fatalf("holder keys %q, want %q", keys, want)
+		}
+		var h lockHolder
+		if err := json.Unmarshal(b, &h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Run != "r-1" || h.Label != "make test*" || h.PID != os.Getpid() ||
+			h.StartedUnixMs < before || h.StartedUnixMs > time.Now().UnixMilli() {
+			t.Fatalf("holder %+v", h)
+		}
+	})
+
+	t.Run("wait note", func(t *testing.T) {
+		now := time.Now()
+		started := strconv.FormatInt(now.Add(-65*time.Second).UnixMilli(), 10)
+		cases := []struct{ holder, want string }{
+			{`{"run":"r-1","started_unix_ms":` + started + `,"pid":1,"label":"make test*"}`,
+				"waiting for remote lock (held by run r-1, make test*, 1m5s)"},
+			{`{"run":"","started_unix_ms":` + started + `,"pid":1,"label":"fetch"}`,
+				"waiting for remote lock (held by fetch, 1m5s)"},
+			{`{"run":"r-1","started_unix_ms":` + started + `,"pid":1}`,
+				"waiting for remote lock (held by run r-1, 1m5s)"},
+			{`{"run":"","started_unix_ms":` + started + `,"pid":1,"label":""}`,
+				"waiting for remote lock (held by unknown)"},
+			{`{"run":`, "waiting for remote lock (held by unknown)"},
+			{"", "waiting for remote lock (held by unknown)"},
+		}
+		for _, tc := range cases {
+			if got := waitNote([]byte(tc.holder), now); got != tc.want {
+				t.Errorf("waitNote(%s) = %q, want %q", tc.holder, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("exec", func(t *testing.T) {
+		f := newFixture(t)
+		req := f.request("true")
+		req.Label = "make test*"
+		if e, _ := f.runExec(t, req, nil); e.Error != "" || e.Code != 0 {
+			t.Fatalf("exit = %+v", e)
+		}
+		if h := readHolder(t, f.repoDir(t)); h.Run != "r-test" || h.Label != "make test*" {
+			t.Fatalf("holder %+v", h)
+		}
+	})
+
+	t.Run("fetch", func(t *testing.T) {
+		f := newFixture(t)
+		c := f.start(t)
+		c.startPings()
+		c.send(proto.Request{Protocol: proto.Protocol, Op: proto.OpFetch, Run: "r-fetch", Root: f.root, SentUnixMs: time.Now().UnixMilli()})
+		if e, _ := c.exit(); e.Error != "" {
+			t.Fatalf("fetch: %+v", e)
+		}
+		if h := readHolder(t, f.repoDir(t)); h.Run != "" || h.Label != proto.OpFetch {
+			t.Fatalf("holder %+v", h)
+		}
+	})
+
+	t.Run("forget", func(t *testing.T) {
+		f := newFixture(t)
+		unremovable(t, f.root)
+		c := f.start(t)
+		c.startPings()
+		c.send(proto.Request{Protocol: proto.Protocol, Op: proto.OpForget, Run: "r-forget", Root: f.root})
+		if e, _ := c.exit(); e.Error == "" {
+			t.Fatal("forget removed a root it could not remove")
+		}
+		if h := readHolder(t, f.repoDir(t)); h.Run != "" || h.Label != proto.OpForget {
+			t.Fatalf("holder %+v", h)
+		}
+	})
+
+	t.Run("evict", func(t *testing.T) {
+		e := newSpaceEnv(t)
+		other := e.path("other")
+		dir := e.addCopy(other, other, time.Now().Add(-time.Hour))
+		unremovable(t, other)
+		c, ok := e.srv.readCandidate(dir)
+		if !ok {
+			t.Fatal("copy record not readable")
+		}
+		if e.ss.evict(c) {
+			t.Fatal("evicted a copy it could not remove")
+		}
+		if h := readHolder(t, dir); h.Run != "" || h.Label != "evict" {
+			t.Fatalf("holder %+v", h)
+		}
+	})
+}
+
+func TestChildEnvStatus(t *testing.T) {
+	statusVars := func(env []string) []string {
+		var out []string
+		for _, kv := range env {
+			if strings.HasPrefix(kv, ownEnvPrefix) {
+				out = append(out, kv)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	fwd := map[string]string{"FWD": "1"}
+	env := childEnv(fwd, "/s/status/r-1")
+	if got, want := statusVars(env), []string{"SENDAWAY_PASSTHROUGH=1", "SENDAWAY_STATUS=/s/status/r-1"}; !slices.Equal(got, want) || !slices.Contains(env, "FWD=1") {
+		t.Errorf("childEnv with a status = %q", env)
+	}
+	if got, want := statusVars(childEnv(fwd, "")), []string{"SENDAWAY_PASSTHROUGH=1"}; !slices.Equal(got, want) {
+		t.Errorf("childEnv without a status has %q, want %q", got, want)
+	}
+	forged := map[string]string{"SENDAWAY_STATUS": "/tmp/forged", "SENDAWAY_PASSTHROUGH": "0", "KEEP": "1"}
+	if got := dropOwnVars(forged); !maps.Equal(got, map[string]string{"KEEP": "1"}) {
+		t.Errorf("dropOwnVars = %v", got)
+	}
+
+	f := newFixture(t)
+	run := func(id string) []string {
+		req := f.request("sh", "-c", "env")
+		req.Run = id
+		req.Env = forged
+		e, got := f.runExec(t, req, nil)
+		if e.Error != "" || e.Code != 0 {
+			t.Fatalf("exit = %+v", e)
+		}
+		lines := strings.Split(text(got, proto.TypeOut), "\n")
+		if !slices.Contains(lines, "KEEP=1") {
+			t.Fatalf("forwarded variable missing:\n%s", text(got, proto.TypeOut))
+		}
+		return statusVars(lines)
+	}
+	want := []string{"SENDAWAY_PASSTHROUGH=1", "SENDAWAY_STATUS=" + filepath.Join(f.repoDir(t), statusDir, "r-env")}
+	if got := run("r-env"); !slices.Equal(got, want) {
+		t.Errorf("with a run id: %q, want %q", got, want)
+	}
+	if got, want := run(""), []string{"SENDAWAY_PASSTHROUGH=1"}; !slices.Equal(got, want) {
+		t.Errorf("without a run id: %q, want %q", got, want)
+	}
+}
+
+func TestHostStateHasNoArgv(t *testing.T) {
+	const sentinel = "SENTINEL-c0ffee"
+	f := newFixture(t)
+	f.write(t, "wait.sh", "#!/bin/sh\nprintf '%s\\n' working > \"$SENDAWAY_STATUS\"\nwhile [ ! -e \"$2\" ]; do sleep 0.05; done\n")
+	if err := os.Chmod(filepath.Join(f.root, "wait.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	release := filepath.Join(t.TempDir(), "release")
+	req := f.request("./wait.sh", sentinel, release)
+	req.Label = "wait.sh"
+	req.Env = map[string]string{"FWD_VALUE": sentinel}
+	req.Manifest = []string{"wait.sh"}
+	req.Prepare = []proto.PrepareRule{{When: []string{"wait.sh"}, Run: []string{"true"}}}
+
+	scan := func(when string) {
+		t.Helper()
+		err := filepath.WalkDir(f.state, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if strings.Contains(p, sentinel) {
+				t.Errorf("%s: state path %s holds the sentinel", when, p)
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			if strings.Contains(string(b), sentinel) {
+				t.Errorf("%s: %s holds the sentinel: %q", when, p, b)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c := f.start(t)
+	c.startPings()
+	c.send(req)
+	c.until(proto.TypeReady)
+	if err := c.frame(proto.TypePushed); err != nil {
+		t.Fatal(err)
+	}
+	status := filepath.Join(f.repoDir(t), statusDir, "r-test")
+	deadline := time.Now().Add(waitLimit)
+	for !exists(status) {
+		if time.Now().After(deadline) {
+			t.Fatal("the command never wrote its status")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	scan("during the run")
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := c.exit(); e.Error != "" || e.Code != 0 {
+		t.Fatalf("exit = %+v", e)
+	}
+	scan("after the run")
 }

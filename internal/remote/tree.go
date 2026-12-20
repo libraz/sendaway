@@ -19,30 +19,31 @@ const (
 )
 
 // applyDeletions removes what the previous run sent and this one does not,
-// then clears entries whose type changed so the push can replace them.
-func (ss *session) applyDeletions(root, dir string, cur []string) error {
+// then clears entries whose type changed so the push can replace them. It
+// reports whether a previous manifest was found; false when root is missing.
+func (ss *session) applyDeletions(root, dir string, cur []string) (hadManifest bool, err error) {
 	info, err := os.Lstat(root)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !info.IsDir() {
-		return &fs.PathError{Op: "sync", Path: root, Err: syscall.ENOTDIR}
+		return false, &fs.PathError{Op: "sync", Path: root, Err: syscall.ENOTDIR}
 	}
 	prev, ok, err := readManifest(dir)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if ok {
 		if err := deleteRemoved(root, prev, cur); err != nil {
-			return err
+			return false, err
 		}
 	} else {
 		ss.note(noStateNote)
 	}
-	return removeTypeChanges(root, cur)
+	return ok, removeTypeChanges(root, cur)
 }
 
 // deleteRemoved deletes the files of prev missing from cur and then every
