@@ -1,4 +1,4 @@
-// Package proto defines the sendaway wire protocol (protocol 1): length-prefixed
+// Package proto defines the sendaway wire protocol (protocol 2): length-prefixed
 // frames and the JSON payloads carried in them.
 package proto
 
@@ -10,7 +10,7 @@ import (
 )
 
 // Protocol is the wire protocol version. Peers with different versions must not exchange requests.
-const Protocol = 1
+const Protocol = 2
 
 // MaxFrameLen is the largest frame body in bytes.
 const MaxFrameLen = 16 << 20
@@ -21,7 +21,7 @@ var ErrFrameTooLarge = errors.New("frame exceeds maximum length")
 // Type is the one-byte frame type.
 type Type byte
 
-// Frame types. The remote side sends TypeHello through TypeReady; the shim sends TypeCancel through TypePing.
+// Frame types. The remote side sends TypeHello through TypeReady and TypeInfo; the shim sends TypeCancel through TypePing.
 const (
 	TypeHello  Type = 0x01
 	TypeOut    Type = 0x02
@@ -29,6 +29,7 @@ const (
 	TypeNote   Type = 0x04
 	TypeExit   Type = 0x05
 	TypeReady  Type = 0x06
+	TypeInfo   Type = 0x07 // JSON answer to a query op such as ps
 	TypeCancel Type = 0x10
 	TypePushed Type = 0x11
 	TypePing   Type = 0x12

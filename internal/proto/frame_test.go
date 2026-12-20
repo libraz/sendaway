@@ -8,6 +8,15 @@ import (
 	"testing"
 )
 
+func TestProtocolVersion(t *testing.T) {
+	if Protocol != 2 {
+		t.Fatalf("Protocol = %d, want 2", Protocol)
+	}
+	if TypeInfo != 0x07 {
+		t.Fatalf("TypeInfo = 0x%02x, want 0x07", byte(TypeInfo))
+	}
+}
+
 // frameHeader returns a frame header declaring a body of n bytes.
 func frameHeader(t Type, n uint32) []byte {
 	hdr := make([]byte, headerLen)
